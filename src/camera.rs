@@ -1,4 +1,5 @@
-use crate::{PixelRect, TileCoord, TILE_SIZE_PX, WRITING_ZOOM};
+use crate::{PixelRect, TILE_SIZE_PX, WRITING_ZOOM};
+use crate::document::TileCoord;
 use tiny_skia::Transform;
 use winit::dpi::PhysicalPosition;
 
