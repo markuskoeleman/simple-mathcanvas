@@ -1,5 +1,4 @@
-use crate::VectorStroke;
-
+use crate::document::VectorStroke;
 
 // Controls the density and smoothness of captured handwriting.
 // Sampling distance is measured in screen pixels, keeping input
