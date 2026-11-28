@@ -5,7 +5,6 @@ use softbuffer::Rect;
 // Keep disjoint damage regions separate, but bound history and per-frame work.
 const MAX_DAMAGE_RECTS: usize = 24;
 
-
 // A rectangle describing the portion of the framebuffer that changed.
 // Coordinates use exclusive maximum bounds: x1 and y1 are not included.
 #[derive(Clone, Copy, Debug)]
