@@ -1,13 +1,12 @@
 use font8x8::{BASIC_FONTS, LATIN_FONTS, UnicodeFonts};
 use tiny_skia::Pixmap;
 
-use crate::PixelRect;
+use crate::app::PixelRect;
 
 const COMMAND_BAR_HEIGHT: u32 = 48;
 const COMMAND_FONT_SCALE: u32 = 2;
 const COMMAND_GLYPH_ADVANCE: usize = 18;
 const COMMAND_MAX_INPUT_BYTES: usize = 1024;
-
 
 // The command bar is intentionally tiny: winit handles text input and a
 // built-in 8x8 bitmap font is painted directly into a small framebuffer strip.

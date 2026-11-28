@@ -2,11 +2,13 @@ use std::collections::{HashMap, HashSet};
 
 use tiny_skia::{Color, Pixmap, Transform};
 
-use crate::camera::Camera;
-use crate::damage::add_damage_rect;
-use crate::document::{tile_coords_for_bounds, Document, TileCoord};
-use crate::{PixelRect, Presenter, TILE_SIZE_PX, WRITING_ZOOM};
-
+use crate::app::camera::Camera;
+use crate::app::damage::add_damage_rect;
+use crate::app::document::{Document, TileCoord, tile_coords_for_bounds};
+use crate::{
+    TILE_SIZE_PX, WRITING_ZOOM,
+    app::{PixelRect, Presenter},
+};
 
 const TILE_SIZE_WORLD: f32 = TILE_SIZE_PX as f32;
 // Bound the raster cache by memory rather than tile count. A 512px RGBA8 tile
@@ -95,7 +97,6 @@ fn composite_tile_region(
             .copy_from_slice(&source_data[source_start..source_start + copy_bytes]);
     }
 }
-
 
 #[derive(Default)]
 pub struct TileRenderer {
@@ -350,4 +351,3 @@ impl TileRenderer {
         }
     }
 }
-

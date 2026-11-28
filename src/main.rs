@@ -1,19 +1,5 @@
-mod persistence;
-mod tile_renderer;
-mod presenter;
-pub use presenter::Presenter;
-mod interaction;
-pub use interaction::InteractionMode;
-mod damage;
-pub use damage::PixelRect;
-
-mod camera;
-mod geometry;
-mod command_bar;
-mod document;
-
-use document::Document;
-use persistence::{load_document, resolve_command_line_document_path};
+use app::document::Document;
+use app::persistence::{load_document, resolve_command_line_document_path};
 
 use std::ffi::{OsStr, OsString};
 use std::fmt;

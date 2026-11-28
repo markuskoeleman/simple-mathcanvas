@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use winit::event_loop::EventLoopProxy;
 
-use crate::document::Document;
+use crate::app::document::Document;
 
 // Autosave is armed by the first persistent document edit, not polled every
 // minute. Further edits do not move the deadline, so continuous writing cannot

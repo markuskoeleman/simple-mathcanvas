@@ -6,10 +6,10 @@ use softbuffer::{Rect, Surface};
 use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke as SkiaStroke};
 use winit::window::Window;
 
-use crate::camera::Camera;
-use crate::damage::{add_damage_rect, coalesce_ordered};
-use crate::document::VectorStroke;
-use crate::{InteractionMode, PixelRect};
+use crate::app::camera::Camera;
+use crate::app::damage::{add_damage_rect, coalesce_ordered};
+use crate::app::document::VectorStroke;
+use crate::app::{InteractionMode, PixelRect};
 
 // xor colors to invert them
 const RGB_INVERT_MASK: u32 = 0x00FF_FFFF;

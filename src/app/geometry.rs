@@ -1,4 +1,4 @@
-use crate::document::VectorStroke;
+use crate::app::document::VectorStroke;
 
 // Controls the density and smoothness of captured handwriting.
 // Sampling distance is measured in screen pixels, keeping input
@@ -11,7 +11,6 @@ pub const STROKE_SIMPLIFICATION_RATIO: f32 = 0.5;
 
 pub const ERASER_FLATNESS_PX: f32 = 0.75;
 const ERASER_MAX_SUBDIVISION_DEPTH: u32 = 12;
-
 
 pub fn rdp_simplify(pts: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
     if pts.len() < 3 {

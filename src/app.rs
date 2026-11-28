@@ -1,3 +1,13 @@
+pub mod camera;
+pub mod command_bar;
+pub mod damage;
+pub mod document;
+pub mod geometry;
+pub mod interaction;
+pub mod persistence;
+pub mod presenter;
+pub mod tile_renderer;
+
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::num::NonZeroU32;
@@ -18,27 +28,25 @@ use winit::window::{
     WindowId,
 };
 
-use crate::camera::{Camera, CameraSnapshot, ViewMode};
-use crate::command_bar::{command_bar_rect, draw_command_bar, CommandBar};
-use crate::damage::add_damage_rect;
-use crate::document::{Document, VectorStroke};
-use crate::geometry::{
+use crate::app::camera::{Camera, CameraSnapshot, ViewMode};
+use crate::app::command_bar::{CommandBar, command_bar_rect, draw_command_bar};
+use crate::app::damage::add_damage_rect;
+use crate::app::document::{Document, VectorStroke};
+use crate::app::geometry::{
+    ERASER_FLATNESS_PX, STROKE_SAMPLE_DISTANCE_PX, STROKE_SIMPLIFICATION_RATIO,
     stroke_touched_by_eraser,
-    ERASER_FLATNESS_PX,
-    STROKE_SAMPLE_DISTANCE_PX,
-    STROKE_SIMPLIFICATION_RATIO,
 };
-use crate::interaction::{HeldInputs, Interaction, InteractionMode, STROKE_PALETTE};
-use crate::persistence::{
+use crate::app::interaction::{HeldInputs, Interaction, InteractionMode, STROKE_PALETTE};
+use crate::app::persistence::{
+    AUTOSAVE_INTERVAL, AutosaveCommand, AutosaveCompletion, AutosaveState, AutosaveWorker,
     resolve_save_as_document_path,
-    AutosaveCommand,
-    AutosaveCompletion,
-    AutosaveState,
-    AutosaveWorker,
-    AUTOSAVE_INTERVAL,
 };
-use crate::tile_renderer::TileRenderer;
-use crate::{log_error, PixelRect, Presenter, WRITING_ZOOM};
+use crate::app::tile_renderer::TileRenderer;
+use crate::{
+    WRITING_ZOOM,
+    app::{damage::PixelRect, presenter::Presenter},
+    log_error,
+};
 
 // Used when winit cannot report the current monitor's refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667); // ~60 FPS

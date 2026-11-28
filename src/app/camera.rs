@@ -1,8 +1,7 @@
-use crate::{PixelRect, TILE_SIZE_PX, WRITING_ZOOM};
-use crate::document::TileCoord;
+use crate::app::document::TileCoord;
+use crate::{TILE_SIZE_PX, WRITING_ZOOM, app::damage::PixelRect};
 use tiny_skia::Transform;
 use winit::dpi::PhysicalPosition;
-
 
 #[derive(Clone, Copy)]
 pub struct CameraSnapshot {

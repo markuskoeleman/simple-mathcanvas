@@ -4,12 +4,11 @@ use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
 use tiny_skia::{Paint, Path, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 
-use crate::geometry::rdp_simplify;
+use crate::app::geometry::rdp_simplify;
 
 const DOCUMENT_FILE_MAGIC: [u8; 8] = *b"MCANVAS\0";
 const DOCUMENT_FORMAT_VERSION: u16 = 2;
 const LEGACY_DOCUMENT_FORMAT_VERSION: u16 = 1;
-
 
 const SPATIAL_CELL_WORLD_SIZE: f32 = 512.0;
 
@@ -18,7 +17,6 @@ pub struct TileCoord {
     pub x: i32,
     pub y: i32,
 }
-
 
 pub fn tile_coords_for_bounds(bounds: [f32; 4], world_size: f32) -> Vec<TileCoord> {
     let min_x = (bounds[0] / world_size).floor() as i32;
@@ -34,7 +32,6 @@ pub fn tile_coords_for_bounds(bounds: [f32; 4], world_size: f32) -> Vec<TileCoor
     }
     coords
 }
-
 
 #[derive(Default)]
 struct SpatialIndex {
