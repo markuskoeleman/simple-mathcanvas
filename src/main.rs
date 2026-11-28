@@ -1,28 +1,60 @@
-use serde::ser::SerializeSeq;
-use font8x8::{BASIC_FONTS, LATIN_FONTS, UnicodeFonts};
-use serde::{Deserialize, Serialize};
+mod persistence;
+mod damage;
+
+pub use damage::PixelRect;
+use damage::{add_damage_rect, coalesce_ordered};
+
+use persistence::{
+    load_document,
+    resolve_command_line_document_path,
+    resolve_save_as_document_path,
+    AutosaveCommand,
+    AutosaveCompletion,
+    AutosaveState,
+    AutosaveWorker,
+    AUTOSAVE_INTERVAL,
+};
+
+mod camera;
+mod geometry;
+mod command_bar;
+mod document;
+
+use document::{
+    tile_coords_for_bounds,
+    Document,
+    TileCoord,
+    VectorStroke,
+};
+
+use camera::{Camera, CameraSnapshot, ViewMode};
+use geometry::{
+    stroke_touched_by_eraser,
+    ERASER_FLATNESS_PX,
+    STROKE_SAMPLE_DISTANCE_PX,
+    STROKE_SIMPLIFICATION_RATIO,
+};
+use command_bar::{command_bar_rect, draw_command_bar, CommandBar};
+
+
 use softbuffer::{Context, Rect, Surface};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, OpenOptions};
 use std::fmt;
+use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};
-use std::path::{Component, Path as FsPath, PathBuf};
+use std::num::NonZeroU32;
+use std::path::PathBuf;
 #[cfg(unix)]
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{self, Receiver, Sender};
-use std::thread::{self, JoinHandle};
-use std::num::NonZeroU32;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
-use tiny_skia::{Color, Paint, Path, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
+use tiny_skia::{Color, Paint, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
 use winit::application::ApplicationHandler;
 use winit::cursor::{Cursor, CursorIcon, CustomCursorSource};
 use winit::dpi::PhysicalPosition;
-use winit::event::{
-    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, WindowEvent,
-};
+use winit::event::{ButtonSource, ElementState, Ime, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{
@@ -59,8 +91,7 @@ fn application_log_path() -> Option<PathBuf> {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .or_else(|| {
-            std::env::var_os("HOME")
-                .map(|home| PathBuf::from(home).join(".local").join("state"))
+            std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local").join("state"))
         })?;
 
     Some(state_home.join("mathcanvas").join("mathcanvas.log"))
@@ -140,54 +171,26 @@ fn spawn_detached(arguments: &[OsString]) -> io::Result<()> {
     Ok(())
 }
 
-// Controls the density and smoothness of captured handwriting.
-// Sampling distance is measured in screen pixels, keeping input
-// consistent at the fixed writing scale. The simplification ratio determines
-// how aggressively redundant points are removed when a stroke is
-// committed. Its tolerance is also converted to world space using
-// the current zoom level.
-const STROKE_SAMPLE_DISTANCE_PX: f32 = 2.0;
-const STROKE_SIMPLIFICATION_RATIO: f32 = 0.5;
-
-const ERASER_FLATNESS_PX: f32 = 0.75;
-const ERASER_MAX_SUBDIVISION_DEPTH: u32 = 12;
-
 const DEFAULT_STROKE_WIDTH: f32 = 2.2;
 const DEFAULT_STROKE_COLOR: [u8; 4] = [255, 255, 255, 255];
 
 // Number keys 1-9 select these colours. Slot 1 intentionally preserves the
 // original white brush; replace slots 2-9 with the palette you prefer.
 const STROKE_PALETTE: &[[u8; 4]] = &[
-    DEFAULT_STROKE_COLOR,       // 1: default white
-    [255, 96, 96, 255],         // 2: placeholder
-    [255, 176, 64, 255],        // 3: placeholder
-    [232, 220, 80, 255],        // 4: placeholder
-    [88, 196, 120, 255],        // 5: placeholder
-    [64, 196, 196, 255],        // 6: placeholder
-    [88, 136, 248, 255],        // 7: placeholder
-    [168, 112, 232, 255],       // 8: placeholder
-    [232, 112, 184, 255],       // 9: placeholder
+    DEFAULT_STROKE_COLOR, // 1: default white
+    [255, 96, 96, 255],   // 2: placeholder
+    [255, 176, 64, 255],  // 3: placeholder
+    [232, 220, 80, 255],  // 4: placeholder
+    [88, 196, 120, 255],  // 5: placeholder
+    [64, 196, 196, 255],  // 6: placeholder
+    [88, 136, 248, 255],  // 7: placeholder
+    [168, 112, 232, 255], // 8: placeholder
+    [232, 112, 184, 255], // 9: placeholder
 ];
 
 // Used when winit cannot report the current monitor's refresh rate.
 const DEFAULT_FRAME_INTERVAL: Duration = Duration::from_micros(16_667); // ~60 FPS
 
-// Autosave is armed by the first persistent document edit, not polled every
-// minute. Further edits do not move the deadline, so continuous writing cannot
-// postpone an autosave indefinitely.
-const AUTOSAVE_INTERVAL: Duration = Duration::from_secs(60);
-const COMMAND_BAR_HEIGHT: u32 = 48;
-const COMMAND_FONT_SCALE: u32 = 2;
-const COMMAND_GLYPH_ADVANCE: usize = 18;
-const COMMAND_MAX_INPUT_BYTES: usize = 1024;
-// Relative Save As names are stored beneath ~/uni/mathcanvas. Command-line
-// arguments use their actual filesystem paths and do not use this root.
-const DOCUMENT_STORAGE_DIR: &str = "uni/mathcanvas";
-const DOCUMENT_EXTENSION: &str = "mathcanvas";
-const DOCUMENT_FILE_MAGIC: [u8; 8] = *b"MCANVAS\0";
-const DOCUMENT_FORMAT_VERSION: u16 = 2;
-const LEGACY_DOCUMENT_FORMAT_VERSION: u16 = 1;
-static TEMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 // Keyboard camera navigation uses most of the viewport per page jump while
 // retaining overlap for orientation. Shift provides a smaller nudge.
@@ -212,10 +215,7 @@ fn pack_rgb(red: u8, green: u8, blue: u8, xor: u32) -> u32 {
 #[inline]
 fn convert_row(destination: &mut [u32], source_rgba: &[u8], xor: u32) {
     debug_assert_eq!(destination.len(), source_rgba.len() / 4);
-    for (destination_pixel, rgba) in destination
-        .iter_mut()
-        .zip(source_rgba.chunks_exact(4))
-    {
+    for (destination_pixel, rgba) in destination.iter_mut().zip(source_rgba.chunks_exact(4)) {
         *destination_pixel = pack_rgb(rgba[0], rgba[1], rgba[2], xor);
     }
 }
@@ -229,190 +229,19 @@ const WRITING_ZOOM: f32 = 1.0;
 // Exact integer-aligned copying means tiles need no resampling gutters.
 const TILE_SIZE_PX: u32 = 512;
 const TILE_SIZE_WORLD: f32 = TILE_SIZE_PX as f32;
-const SPATIAL_CELL_WORLD_SIZE: f32 = 512.0;
 // Bound the raster cache by memory rather than tile count. A 512px RGBA8 tile
 // occupies exactly 1 MiB, allowing 128 tiles within the 128 MiB soft limit.
 const MAX_TILE_CACHE_BYTES: usize = 64 * 1024 * 1024;
 const TILE_BITMAP_BYTES: usize = TILE_SIZE_PX as usize * TILE_SIZE_PX as usize * 4;
 
-// Keep disjoint damage regions separate, but bound history and per-frame work.
-const MAX_DAMAGE_RECTS: usize = 24;
 
-// --- Serializable Vector Data Model ---
 
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CubicSegment {
-    pub ctrl1: [f32; 2],
-    pub ctrl2: [f32; 2],
-    pub end: [f32; 2],
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct VectorStroke {
-    pub bounds: [f32; 4], // [min_x, min_y, max_x, max_y] in world space
-    pub width: f32,
-    pub color: [u8; 4],
-    pub start: [f32; 2],
-    pub segments: Vec<CubicSegment>,
-}
-
-impl VectorStroke {
-    pub fn from_raw_points(
-        raw: &[[f32; 2]],
-        width: f32,
-        color: [u8; 4],
-        epsilon: f32,
-    ) -> Option<Self> {
-        if raw.is_empty() {
-            return None;
-        }
-        let pts = rdp_simplify(raw, epsilon);
-        if pts.len() == 1 {
-            let p = pts[0];
-            return Some(Self {
-                bounds: [p[0] - width, p[1] - width, p[0] + width, p[1] + width],
-                width,
-                color,
-                start: p,
-                segments: vec![CubicSegment {
-                    ctrl1: p,
-                    ctrl2: p,
-                    end: [p[0] + 0.01, p[1] + 0.01],
-                }],
-            });
-        }
-
-        // Preserve sharp corners (> 65 degrees) for math symbols (+, =, sqrt)
-        let mut corners = vec![0];
-        for i in 1..pts.len() - 1 {
-            let v1 = [pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]];
-            let v2 = [pts[i + 1][0] - pts[i][0], pts[i + 1][1] - pts[i][1]];
-            let len1 = (v1[0] * v1[0] + v1[1] * v1[1]).sqrt();
-            let len2 = (v2[0] * v2[0] + v2[1] * v2[1]).sqrt();
-            if len1 > 1e-4 && len2 > 1e-4 {
-                let cos_angle = ((v1[0] * v2[0] + v1[1] * v2[1]) / (len1 * len2)).clamp(-1.0, 1.0);
-                if cos_angle.acos() > 65.0_f32.to_radians() {
-                    corners.push(i);
-                }
-            }
-        }
-        corners.push(pts.len() - 1);
-
-        let mut segments = Vec::new();
-        let mut min_x = f32::MAX;
-        let mut min_y = f32::MAX;
-        let mut max_x = f32::MIN;
-        let mut max_y = f32::MIN;
-
-        for p in &pts {
-            min_x = min_x.min(p[0]);
-            min_y = min_y.min(p[1]);
-            max_x = max_x.max(p[0]);
-            max_y = max_y.max(p[1]);
-        }
-
-        for pair in corners.windows(2) {
-            let sub = &pts[pair[0]..=pair[1]];
-            for i in 0..sub.len() - 1 {
-                let p0 = if i == 0 { sub[0] } else { sub[i - 1] };
-                let p1 = sub[i];
-                let p2 = sub[i + 1];
-                let p3 = if i + 2 >= sub.len() {
-                    sub[i + 1]
-                } else {
-                    sub[i + 2]
-                };
-
-                let ctrl1 = [p1[0] + (p2[0] - p0[0]) / 6.0, p1[1] + (p2[1] - p0[1]) / 6.0];
-                let ctrl2 = [p2[0] - (p3[0] - p1[0]) / 6.0, p2[1] - (p3[1] - p1[1]) / 6.0];
-
-                for c in [ctrl1, ctrl2, p2] {
-                    min_x = min_x.min(c[0]);
-                    min_y = min_y.min(c[1]);
-                    max_x = max_x.max(c[0]);
-                    max_y = max_y.max(c[1]);
-                }
-
-                segments.push(CubicSegment {
-                    ctrl1,
-                    ctrl2,
-                    end: p2,
-                });
-            }
-        }
-
-        let pad = width * 1.5;
-        Some(Self {
-            bounds: [min_x - pad, min_y - pad, max_x + pad, max_y + pad],
-            width,
-            color,
-            start: pts[0],
-            segments,
-        })
-    }
-
-    fn build_render_path(&self) -> Option<Path> {
-        let mut pb = PathBuilder::new();
-
-        pb.move_to(self.start[0], self.start[1]);
-
-        for seg in &self.segments {
-            pb.cubic_to(
-                seg.ctrl1[0],
-                seg.ctrl1[1],
-                seg.ctrl2[0],
-                seg.ctrl2[1],
-                seg.end[0],
-                seg.end[1],
-            );
-        }
-
-        pb.finish()
-    }
-
-    fn draw_to_pixmap(&self, path: &Path, pixmap: &mut Pixmap, transform: Transform) {
-        let mut paint = Paint::default();
-
-        paint.set_color_rgba8(self.color[0], self.color[1], self.color[2], self.color[3]);
-
-        paint.anti_alias = true;
-
-        let stroke = SkiaStroke {
-            width: self.width,
-            line_cap: tiny_skia::LineCap::Round,
-            line_join: tiny_skia::LineJoin::Round,
-            ..Default::default()
-        };
-
-        pixmap.stroke_path(path, &paint, &stroke, transform, None);
-    }
-}
-
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-struct TileCoord {
-    x: i32,
-    y: i32,
-}
 
 struct CachedTile {
     pixmap: Pixmap,
     last_used: u64,
 }
 
-fn tile_coords_for_bounds(bounds: [f32; 4], world_size: f32) -> Vec<TileCoord> {
-    let min_x = (bounds[0] / world_size).floor() as i32;
-    let min_y = (bounds[1] / world_size).floor() as i32;
-    let max_x = (bounds[2] / world_size).floor() as i32;
-    let max_y = (bounds[3] / world_size).floor() as i32;
-
-    let mut coords = Vec::new();
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            coords.push(TileCoord { x, y });
-        }
-    }
-    coords
-}
 
 // Conservative axis-aligned bounds test used after the spatial-cell query.
 // Inclusive edges keep strokes touching a tile boundary in both adjacent tiles.
@@ -491,445 +320,6 @@ fn composite_tile_region(
     }
 }
 
-fn rdp_simplify(pts: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
-    if pts.len() < 3 {
-        return pts.to_vec();
-    }
-
-    // Iterative Douglas-Peucker avoids recursive calls and the temporary Vec
-    // allocations made at every level of the recursive implementation.
-    // Keep the same distance calculation and strict comparisons as the
-    // original implementation so points near the tolerance boundary behave
-    // consistently.
-    let mut keep = vec![false; pts.len()];
-    keep[0] = true;
-    keep[pts.len() - 1] = true;
-
-    let mut stack = Vec::new();
-    stack.push((0usize, pts.len() - 1));
-
-    while let Some((start_index, end_index)) = stack.pop() {
-        if end_index <= start_index + 1 {
-            continue;
-        }
-
-        let first = pts[start_index];
-        let last = pts[end_index];
-        let dx = last[0] - first[0];
-        let dy = last[1] - first[1];
-        let len_sq = dx * dx + dy * dy;
-
-        let mut max_dist = 0.0f32;
-        let mut furthest_index = start_index;
-
-        for (index, point) in pts
-            .iter()
-            .enumerate()
-            .take(end_index)
-            .skip(start_index + 1)
-        {
-            let dist = if len_sq < 1e-6 {
-                ((point[0] - first[0]).powi(2) + (point[1] - first[1]).powi(2)).sqrt()
-            } else {
-                let t = (((point[0] - first[0]) * dx
-                    + (point[1] - first[1]) * dy)
-                    / len_sq)
-                    .clamp(0.0, 1.0);
-                let proj_x = first[0] + t * dx;
-                let proj_y = first[1] + t * dy;
-                ((point[0] - proj_x).powi(2) + (point[1] - proj_y).powi(2)).sqrt()
-            };
-
-            if dist > max_dist {
-                max_dist = dist;
-                furthest_index = index;
-            }
-        }
-
-        if max_dist > epsilon {
-            keep[furthest_index] = true;
-            // Push right first so the left interval is processed next, matching
-            // the original recursive traversal order (the retained set is the
-            // same either way).
-            stack.push((furthest_index, end_index));
-            stack.push((start_index, furthest_index));
-        }
-    }
-
-    pts.iter()
-        .zip(keep.iter())
-        .filter_map(|(point, &retained)| retained.then_some(*point))
-        .collect()
-}
-
-fn point_to_segment_distance_squared(point: [f32; 2], start: [f32; 2], end: [f32; 2]) -> f32 {
-    let dx = end[0] - start[0];
-    let dy = end[1] - start[1];
-
-    let len_sq = dx * dx + dy * dy;
-
-    let t = if len_sq > 1e-6 {
-        (((point[0] - start[0]) * dx + (point[1] - start[1]) * dy) / len_sq).clamp(0.0, 1.0)
-    } else {
-        0.0
-    };
-
-    let closest_x = start[0] + t * dx;
-    let closest_y = start[1] + t * dy;
-
-    let diff_x = point[0] - closest_x;
-    let diff_y = point[1] - closest_y;
-
-    diff_x * diff_x + diff_y * diff_y
-}
-
-fn midpoint(a: [f32; 2], b: [f32; 2]) -> [f32; 2] {
-    [(a[0] + b[0]) * 0.5, (a[1] + b[1]) * 0.5]
-}
-
-fn orientation(a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
-    (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
-}
-
-fn segments_intersect(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> bool {
-    const EPSILON: f32 = 1e-6;
-
-    let o1 = orientation(a, b, c);
-    let o2 = orientation(a, b, d);
-    let o3 = orientation(c, d, a);
-    let o4 = orientation(c, d, b);
-
-    let proper_intersection = ((o1 > EPSILON && o2 < -EPSILON) || (o1 < -EPSILON && o2 > EPSILON))
-        && ((o3 > EPSILON && o4 < -EPSILON) || (o3 < -EPSILON && o4 > EPSILON));
-
-    if proper_intersection {
-        return true;
-    }
-
-    fn on_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> bool {
-        p[0] >= a[0].min(b[0]) - 1e-6
-            && p[0] <= a[0].max(b[0]) + 1e-6
-            && p[1] >= a[1].min(b[1]) - 1e-6
-            && p[1] <= a[1].max(b[1]) + 1e-6
-    }
-
-    (o1.abs() <= EPSILON && on_segment(c, a, b))
-        || (o2.abs() <= EPSILON && on_segment(d, a, b))
-        || (o3.abs() <= EPSILON && on_segment(a, c, d))
-        || (o4.abs() <= EPSILON && on_segment(b, c, d))
-}
-
-fn segment_to_segment_distance_squared(a: [f32; 2], b: [f32; 2], c: [f32; 2], d: [f32; 2]) -> f32 {
-    if segments_intersect(a, b, c, d) {
-        return 0.0;
-    }
-
-    point_to_segment_distance_squared(a, c, d)
-        .min(point_to_segment_distance_squared(b, c, d))
-        .min(point_to_segment_distance_squared(c, a, b))
-        .min(point_to_segment_distance_squared(d, a, b))
-}
-
-fn cubic_touched_by_eraser(
-    p0: [f32; 2],
-    p1: [f32; 2],
-    p2: [f32; 2],
-    p3: [f32; 2],
-    eraser_from: [f32; 2],
-    eraser_to: [f32; 2],
-    hit_radius: f32,
-    capsule_bounds: [f32; 4],
-    flatness_tolerance: f32,
-    depth: u32,
-) -> bool {
-    // A cubic Bézier curve lies inside the convex hull of its control points.
-    // If that control-point AABB misses the swept eraser capsule's AABB, this
-    // entire curve segment can be rejected before flatness/subdivision work.
-    let min_x = p0[0].min(p1[0]).min(p2[0]).min(p3[0]);
-    let min_y = p0[1].min(p1[1]).min(p2[1]).min(p3[1]);
-    let max_x = p0[0].max(p1[0]).max(p2[0]).max(p3[0]);
-    let max_y = p0[1].max(p1[1]).max(p2[1]).max(p3[1]);
-    if max_x < capsule_bounds[0]
-        || min_x > capsule_bounds[2]
-        || max_y < capsule_bounds[1]
-        || min_y > capsule_bounds[3]
-    {
-        return false;
-    }
-
-    // Measure how far the control points deviate from
-    // the straight line connecting the curve's endpoints.
-    let deviation_sq = point_to_segment_distance_squared(p1, p0, p3)
-        .max(point_to_segment_distance_squared(p2, p0, p3));
-
-    let deviation = deviation_sq.sqrt();
-
-    // If sufficiently flat, approximate the curve with one line.
-    if deviation <= flatness_tolerance || depth >= ERASER_MAX_SUBDIVISION_DEPTH {
-        // Expand the hit radius by the approximation error.
-        // This avoids missing intersections due to flattening.
-        let allowed_radius = hit_radius + deviation;
-
-        return segment_to_segment_distance_squared(p0, p3, eraser_from, eraser_to)
-            <= allowed_radius * allowed_radius;
-    }
-
-    // Subdivide using De Casteljau's algorithm.
-    let p01 = midpoint(p0, p1);
-    let p12 = midpoint(p1, p2);
-    let p23 = midpoint(p2, p3);
-
-    let p012 = midpoint(p01, p12);
-    let p123 = midpoint(p12, p23);
-
-    let middle = midpoint(p012, p123);
-
-    // Check the first half. Stop immediately if it intersects.
-    if cubic_touched_by_eraser(
-        p0,
-        p01,
-        p012,
-        middle,
-        eraser_from,
-        eraser_to,
-        hit_radius,
-        capsule_bounds,
-        flatness_tolerance,
-        depth + 1,
-    ) {
-        return true;
-    }
-
-    // Otherwise check the second half.
-    cubic_touched_by_eraser(
-        middle,
-        p123,
-        p23,
-        p3,
-        eraser_from,
-        eraser_to,
-        hit_radius,
-        capsule_bounds,
-        flatness_tolerance,
-        depth + 1,
-    )
-}
-
-fn stroke_touched_by_eraser(
-    stroke: &VectorStroke,
-    from: [f32; 2],
-    to: [f32; 2],
-    eraser_radius: f32,
-    flatness_tolerance: f32,
-) -> bool {
-    let hit_radius = eraser_radius + stroke.width * 0.5;
-
-    // Broad-phase stroke rejection. The stored stroke bounds include brush
-    // padding; the capsule uses the eraser's centreline radius here.
-    let min_x = from[0].min(to[0]) - eraser_radius;
-    let min_y = from[1].min(to[1]) - eraser_radius;
-    let max_x = from[0].max(to[0]) + eraser_radius;
-    let max_y = from[1].max(to[1]) + eraser_radius;
-
-    if stroke.bounds[2] < min_x
-        || stroke.bounds[0] > max_x
-        || stroke.bounds[3] < min_y
-        || stroke.bounds[1] > max_y
-    {
-        return false;
-    }
-
-    // Inflate by the complete hit radius, including half the stroke width.
-    // This is computed once per stroke/eraser query and reused for every cubic.
-    let capsule_bounds = [
-        from[0].min(to[0]) - hit_radius,
-        from[1].min(to[1]) - hit_radius,
-        from[0].max(to[0]) + hit_radius,
-        from[1].max(to[1]) + hit_radius,
-    ];
-
-    let mut curve_start = stroke.start;
-
-    for segment in &stroke.segments {
-        if cubic_touched_by_eraser(
-            curve_start,
-            segment.ctrl1,
-            segment.ctrl2,
-            segment.end,
-            from,
-            to,
-            hit_radius,
-            capsule_bounds,
-            flatness_tolerance,
-            0,
-        ) {
-            return true;
-        }
-
-        curve_start = segment.end;
-    }
-
-    false
-}
-
-// A rectangle describing the portion of the framebuffer that changed.
-// Coordinates use exclusive maximum bounds: x1 and y1 are not included.
-#[derive(Clone, Copy, Debug)]
-struct PixelRect {
-    x0: u32,
-    y0: u32,
-    x1: u32,
-    y1: u32,
-}
-
-impl PixelRect {
-    fn full(width: u32, height: u32) -> Self {
-        Self {
-            x0: 0,
-            y0: 0,
-            x1: width,
-            y1: height,
-        }
-    }
-
-    fn from_bounds(
-        min_x: f32,
-        min_y: f32,
-        max_x: f32,
-        max_y: f32,
-        padding: f32,
-        width: u32,
-        height: u32,
-    ) -> Option<Self> {
-        let x0 = (min_x - padding).floor().clamp(0.0, width as f32) as u32;
-        let y0 = (min_y - padding).floor().clamp(0.0, height as f32) as u32;
-        let x1 = (max_x + padding).ceil().clamp(0.0, width as f32) as u32;
-        let y1 = (max_y + padding).ceil().clamp(0.0, height as f32) as u32;
-
-        if x0 >= x1 || y0 >= y1 {
-            return None;
-        }
-
-        Some(Self { x0, y0, x1, y1 })
-    }
-
-    fn union(self, other: Self) -> Self {
-        Self {
-            x0: self.x0.min(other.x0),
-            y0: self.y0.min(other.y0),
-            x1: self.x1.max(other.x1),
-            y1: self.y1.max(other.y1),
-        }
-    }
-
-    fn area(self) -> u64 {
-        (self.x1 - self.x0) as u64 * (self.y1 - self.y0) as u64
-    }
-
-    fn to_softbuffer_rect(self) -> Rect {
-        Rect {
-            x: self.x0,
-            y: self.y0,
-            width: NonZeroU32::new(self.x1 - self.x0).unwrap(),
-            height: NonZeroU32::new(self.y1 - self.y0).unwrap(),
-        }
-    }
-}
-
-// Insert one damaged rectangle while preserving spatial locality. Strongly
-// overlapping rectangles are coalesced; distant rectangles remain independent.
-// If the list reaches its fixed bound, merge the pair with the least extra area.
-fn add_damage_rect(rects: &mut Vec<PixelRect>, mut rect: PixelRect) {
-    let mut index = 0;
-    while index < rects.len() {
-        let existing = rects[index];
-        let union = existing.union(rect);
-        let largest_area = existing.area().max(rect.area());
-
-        // Merge duplicates/containment and close overlaps, but do not let a
-        // growing diagonal bounding box absorb every later segment.
-        if union.area() <= largest_area.saturating_add(largest_area / 4) {
-            rect = union;
-            rects.swap_remove(index);
-            index = 0;
-        } else {
-            index += 1;
-        }
-    }
-    rects.push(rect);
-
-    while rects.len() > MAX_DAMAGE_RECTS {
-        let mut best_pair = (0usize, 1usize);
-        let mut best_extra_area = u64::MAX;
-
-        for i in 0..rects.len() {
-            for j in i + 1..rects.len() {
-                let a = rects[i];
-                let b = rects[j];
-                let extra_area = a.union(b).area().saturating_sub(a.area().saturating_add(b.area()));
-                if extra_area < best_extra_area {
-                    best_extra_area = extra_area;
-                    best_pair = (i, j);
-                }
-            }
-        }
-
-        let (i, j) = best_pair;
-        let merged = rects[i].union(rects[j]);
-        rects.swap_remove(j);
-        rects.swap_remove(i);
-
-        // The merged rectangle may now overlap another nearby region.
-        let mut merged = merged;
-        let mut index = 0;
-        while index < rects.len() {
-            let existing = rects[index];
-            let union = existing.union(merged);
-            let largest_area = existing.area().max(merged.area());
-            if union.area() <= largest_area.saturating_add(largest_area / 4) {
-                merged = union;
-                rects.swap_remove(index);
-                index = 0;
-            } else {
-                index += 1;
-            }
-        }
-        rects.push(merged);
-    }
-}
-
-// Coalesce rectangles emitted along a stroke before inserting them into the
-// bounded damage set. Neighbouring segments are usually spatially adjacent,
-// so this keeps the expensive bounded-set merge work proportional to the
-// number of spatial runs rather than the number of raw stroke samples.
-fn coalesce_ordered<I>(rects: I, out: &mut Vec<PixelRect>)
-where
-    I: IntoIterator<Item = PixelRect>,
-{
-    let mut run: Option<PixelRect> = None;
-
-    for rect in rects {
-        run = Some(match run {
-            None => rect,
-            Some(current) => {
-                let union = current.union(rect);
-                let separate_area = current.area().saturating_add(rect.area());
-                let merge_limit = separate_area.saturating_add(separate_area / 2);
-
-                if union.area() <= merge_limit {
-                    union
-                } else {
-                    add_damage_rect(out, current);
-                    rect
-                }
-            }
-        });
-    }
-
-    if let Some(rect) = run {
-        add_damage_rect(out, rect);
-    }
-}
 
 // Gesture state is represented by one mutually-exclusive mode. Data that only
 // exists during a gesture lives in that variant, so impossible combinations
@@ -982,437 +372,7 @@ impl Default for Interaction {
     }
 }
 
-#[derive(Default)]
-struct SpatialIndex {
-    built: bool,
-    stroke_ids_by_cell: HashMap<TileCoord, Vec<usize>>,
-    cells_by_stroke: HashMap<usize, Vec<TileCoord>>,
-}
 
-// Geometry and its prebuilt tiny-skia path share one stable document slot.
-// Empty slots are tombstones: IDs are their indices and are never reused.
-struct StrokeEntry {
-    stroke: VectorStroke,
-    path: Path,
-}
-
-struct Document {
-    // Insertion order is draw order. Tombstones preserve stable IDs and z-order.
-    // Slots are not reused or compacted in-memory. Serialization omits tombstones;
-    // a future loader can assign compact IDs while rebuilding runtime structures.
-    entries: Vec<Option<StrokeEntry>>,
-    last_live_id: Option<usize>,
-    spatial_index: SpatialIndex,
-    query_cells: Vec<TileCoord>,
-    query_stroke_ids: Vec<usize>,
-}
-
-impl Default for Document {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            last_live_id: None,
-            spatial_index: SpatialIndex::default(),
-            query_cells: Vec::new(),
-            query_stroke_ids: Vec::new(),
-        }
-    }
-}
-
-impl Document {
-    // Return the union of all live stroke bounds. Stroke bounds already include
-    // brush padding, so the overview fit includes the full visible geometry.
-    fn content_bounds(&self) -> Option<[f32; 4]> {
-        let mut bounds: Option<[f32; 4]> = None;
-        for entry in self.entries.iter().flatten() {
-            let stroke_bounds = entry.stroke.bounds;
-            bounds = Some(match bounds {
-                None => stroke_bounds,
-                Some(current) => [
-                    current[0].min(stroke_bounds[0]),
-                    current[1].min(stroke_bounds[1]),
-                    current[2].max(stroke_bounds[2]),
-                    current[3].max(stroke_bounds[3]),
-                ],
-            });
-        }
-        bounds
-    }
-
-    fn ensure_spatial_index_current(&mut self) {
-        if self.spatial_index.built {
-            return;
-        }
-        self.spatial_index.stroke_ids_by_cell.clear();
-        self.spatial_index.cells_by_stroke.clear();
-        for (stroke_id, entry) in self.entries.iter().enumerate() {
-            let Some(entry) = entry.as_ref() else { continue; };
-            let cells = tile_coords_for_bounds(entry.stroke.bounds, SPATIAL_CELL_WORLD_SIZE);
-            for cell in &cells {
-                self.spatial_index.stroke_ids_by_cell.entry(*cell).or_default().push(stroke_id);
-            }
-            self.spatial_index.cells_by_stroke.insert(stroke_id, cells);
-        }
-        self.spatial_index.built = true;
-    }
-
-    fn append_stroke(&mut self, stroke: VectorStroke, path: Path) -> (usize, [f32; 4]) {
-        let bounds = stroke.bounds;
-        let stroke_id = self.entries.len();
-        self.entries.push(Some(StrokeEntry { stroke, path }));
-        self.last_live_id = Some(stroke_id);
-        self.add_stroke_to_spatial_index(stroke_id, bounds);
-        (stroke_id, bounds)
-    }
-
-    fn add_stroke_to_spatial_index(&mut self, stroke_id: usize, bounds: [f32; 4]) {
-        self.ensure_spatial_index_current();
-        if self.spatial_index.cells_by_stroke.contains_key(&stroke_id) {
-            return;
-        }
-        let cells = tile_coords_for_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
-        for cell in &cells {
-            self.spatial_index.stroke_ids_by_cell.entry(*cell).or_default().push(stroke_id);
-        }
-        self.spatial_index.cells_by_stroke.insert(stroke_id, cells);
-    }
-
-    fn remove_stroke_from_spatial_index(&mut self, stroke_id: usize) {
-        if let Some(cells) = self.spatial_index.cells_by_stroke.remove(&stroke_id) {
-            for cell in cells {
-                let remove_entry = if let Some(ids) = self.spatial_index.stroke_ids_by_cell.get_mut(&cell) {
-                    ids.retain(|id| *id != stroke_id);
-                    ids.is_empty()
-                } else {
-                    false
-                };
-                if remove_entry {
-                    self.spatial_index.stroke_ids_by_cell.remove(&cell);
-                }
-            }
-        }
-    }
-
-    fn stroke_render_data(&self, stroke_id: usize) -> Option<(&VectorStroke, &Path)> {
-        let entry = self.entries.get(stroke_id)?.as_ref()?;
-        Some((&entry.stroke, &entry.path))
-    }
-
-    // The spatial index returns IDs in arbitrary cell order; sorting the stable
-    // slot indices restores document/z order without a separate ID->index map.
-    fn for_each_stroke_render_data_intersecting<F>(
-        &mut self,
-        bounds: [f32; 4],
-        mut visit: F,
-    ) where
-        F: FnMut(usize, &VectorStroke, &Path),
-    {
-        self.ensure_spatial_index_current();
-        self.query_cells.clear();
-        self.query_cells
-            .extend(tile_coords_for_bounds(bounds, SPATIAL_CELL_WORLD_SIZE));
-        self.query_stroke_ids.clear();
-
-        for cell in self.query_cells.iter().copied() {
-            if let Some(cell_ids) = self.spatial_index.stroke_ids_by_cell.get(&cell) {
-                self.query_stroke_ids.extend(cell_ids.iter().copied());
-            }
-        }
-        self.query_stroke_ids.sort_unstable();
-        self.query_stroke_ids.dedup();
-
-        for index_in_query in 0..self.query_stroke_ids.len() {
-            let stroke_id = self.query_stroke_ids[index_in_query];
-            let Some(entry) = self.entries.get(stroke_id).and_then(Option::as_ref) else {
-                continue;
-            };
-            visit(stroke_id, &entry.stroke, &entry.path);
-        }
-    }
-
-    // Undo removes the newest live stroke. `last_live_id` avoids repeatedly
-    // scanning a long tail of tombstones while preserving stable slot IDs.
-    fn pop_last_stroke(&mut self) -> Option<VectorStroke> {
-        let stroke_id = self.last_live_id?;
-        let entry = self.entries.get_mut(stroke_id)?.take()?;
-        self.remove_stroke_from_spatial_index(stroke_id);
-        self.last_live_id = self.entries[..stroke_id].iter().rposition(Option::is_some);
-        Some(entry.stroke)
-    }
-
-    // Erasure takes only the hit entries. No document-wide vector compaction or
-    // hash-map rebuild occurs; removed geometry and paths are dropped immediately.
-    fn remove_strokes(&mut self, removed_ids: &HashSet<usize>) -> Vec<VectorStroke> {
-        if removed_ids.is_empty() {
-            return Vec::new();
-        }
-
-        let previous_last_live_id = self.last_live_id;
-        let removed_last_live = previous_last_live_id
-            .is_some_and(|stroke_id| removed_ids.contains(&stroke_id));
-
-        let mut removed = Vec::with_capacity(removed_ids.len());
-        for &stroke_id in removed_ids {
-            let Some(entry) = self.entries.get_mut(stroke_id).and_then(Option::take) else {
-                continue;
-            };
-            self.remove_stroke_from_spatial_index(stroke_id);
-            removed.push(entry.stroke);
-            // `entry.path` is intentionally dropped with the removed entry.
-        }
-
-        if removed_last_live {
-            if let Some(last_id) = previous_last_live_id {
-                self.last_live_id = self.entries[..last_id].iter().rposition(Option::is_some);
-            } else {
-                self.last_live_id = None;
-            }
-        }
-        removed
-    }
-
-    // Serialize persistent vector geometry and the current Writing-mode viewport
-    // centre. Runtime paths, spatial-index structures, query scratch buffers, and
-    // tombstones are deliberately omitted. The viewport is captured only when
-    // an ordinary save is already happening; camera movement never triggers one.
-    fn serialize_for_save(
-        &self,
-        view_center: [f32; 2],
-    ) -> Result<Vec<u8>, postcard::Error> {
-        let snapshot = PersistedDocument {
-            magic: DOCUMENT_FILE_MAGIC,
-            version: DOCUMENT_FORMAT_VERSION,
-            view_center,
-            strokes: LiveStrokeSequence(self),
-        };
-        postcard::to_allocvec(&snapshot)
-    }
-
-    // Rebuild all runtime-only structures from persisted vector geometry.
-    // Version 1 documents did not contain a viewport centre, so they retain the
-    // original default camera position until their next save upgrades the file.
-    // Any invalid stroke rejects the complete document rather than silently
-    // dropping data and later autosaving an incomplete replacement.
-    fn deserialize_from_bytes(bytes: &[u8]) -> Result<(Self, Option<[f32; 2]>), String> {
-        // Read the fixed header separately so a future format version can be
-        // rejected before attempting to interpret its potentially different body.
-        let (header, body) = postcard::take_from_bytes::<PersistedDocumentHeader>(bytes)
-            .map_err(|error| format!("invalid document header: {error}"))?;
-
-        if header.magic != DOCUMENT_FILE_MAGIC {
-            return Err("file is not a MathCanvas document (invalid magic header)".to_owned());
-        }
-
-        let (strokes, view_center, trailing_bytes) = match header.version {
-            LEGACY_DOCUMENT_FORMAT_VERSION => {
-                let (strokes, trailing) = postcard::take_from_bytes::<Vec<VectorStroke>>(body)
-                    .map_err(|error| format!("invalid document data: {error}"))?;
-                (strokes, None, trailing)
-            }
-            DOCUMENT_FORMAT_VERSION => {
-                let (persisted, trailing) =
-                    postcard::take_from_bytes::<PersistedDocumentBodyV2>(body)
-                        .map_err(|error| format!("invalid document data: {error}"))?;
-                if !persisted.view_center.into_iter().all(|value| value.is_finite()) {
-                    return Err("document contains a non-finite viewport centre".to_owned());
-                }
-                (persisted.strokes, Some(persisted.view_center), trailing)
-            }
-            version => {
-                return Err(format!(
-                    "unsupported MathCanvas document version {} (this build supports {} and {})",
-                    version, LEGACY_DOCUMENT_FORMAT_VERSION, DOCUMENT_FORMAT_VERSION
-                ));
-            }
-        };
-
-        if !trailing_bytes.is_empty() {
-            return Err("document contains unexpected trailing data".to_owned());
-        }
-
-        let mut document = Self::default();
-        for (index, stroke) in strokes.into_iter().enumerate() {
-            validate_persisted_stroke(&stroke)
-                .map_err(|error| format!("invalid stroke {}: {error}", index + 1))?;
-            let path = stroke
-                .build_render_path()
-                .ok_or_else(|| format!("could not rebuild render path for stroke {}", index + 1))?;
-            document.append_stroke(stroke, path);
-        }
-
-        Ok((document, view_center))
-    }
-}
-
-// A borrowed Serde sequence avoids building a second Vec of stroke references
-// before serializing. Postcard allocates only the actual output byte buffer.
-struct LiveStrokeSequence<'a>(&'a Document);
-
-impl Serialize for LiveStrokeSequence<'_> {
-    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: serde::Serializer,
-    {
-        let live_count = self.0.entries.iter().filter(|entry| entry.is_some()).count();
-        let mut sequence = serializer.serialize_seq(Some(live_count))?;
-        for entry in self.0.entries.iter().flatten() {
-            sequence.serialize_element(&entry.stroke)?;
-        }
-        sequence.end()
-    }
-}
-
-#[derive(Serialize)]
-struct PersistedDocument<'a> {
-    magic: [u8; 8],
-    version: u16,
-    view_center: [f32; 2],
-    strokes: LiveStrokeSequence<'a>,
-}
-
-#[derive(Deserialize)]
-struct PersistedDocumentBodyV2 {
-    view_center: [f32; 2],
-    strokes: Vec<VectorStroke>,
-}
-
-#[derive(Deserialize)]
-struct PersistedDocumentHeader {
-    magic: [u8; 8],
-    version: u16,
-}
-
-fn validate_persisted_stroke(stroke: &VectorStroke) -> Result<(), &'static str> {
-    let [min_x, min_y, max_x, max_y] = stroke.bounds;
-    if ![min_x, min_y, max_x, max_y, stroke.width, stroke.start[0], stroke.start[1]]
-        .into_iter()
-        .all(|value| value.is_finite())
-    {
-        return Err("contains non-finite coordinates or width");
-    }
-    if min_x > max_x || min_y > max_y {
-        return Err("has inverted bounds");
-    }
-    if stroke.width <= 0.0 {
-        return Err("has a non-positive stroke width");
-    }
-    if stroke.segments.is_empty() {
-        return Err("contains no curve segments");
-    }
-
-    for segment in &stroke.segments {
-        if ![
-            segment.ctrl1[0], segment.ctrl1[1],
-            segment.ctrl2[0], segment.ctrl2[1],
-            segment.end[0], segment.end[1],
-        ]
-        .into_iter()
-        .all(|value| value.is_finite())
-        {
-            return Err("contains non-finite curve coordinates");
-        }
-    }
-
-    Ok(())
-}
-
-#[derive(Clone, Copy)]
-struct CameraSnapshot {
-    // Writing mode is always 1.0x with integer physical-pixel pan.
-    pan: [i32; 2],
-}
-
-#[derive(Clone, Copy, Default)]
-enum ViewMode {
-    #[default]
-    Writing,
-    Overview { writing_camera: CameraSnapshot },
-}
-
-impl ViewMode {
-    fn is_overview(&self) -> bool {
-        matches!(self, Self::Overview { .. })
-    }
-}
-
-struct Camera {
-    // Integer pan is a structural invariant in both modes. Overview may use a
-    // fractional zoom, but its final origin is also rounded to physical pixels.
-    pan: [i32; 2],
-    // Writing mode always uses WRITING_ZOOM; overview temporarily changes it.
-    zoom: f32,
-    cursor_screen: PhysicalPosition<f64>,
-}
-
-impl Default for Camera {
-    fn default() -> Self {
-        Self {
-            pan: [0, 0],
-            zoom: WRITING_ZOOM,
-            cursor_screen: PhysicalPosition::new(0.0, 0.0),
-        }
-    }
-}
-
-impl Camera {
-    // Reconstruct the integer writing-camera pan which places a persisted
-    // world-space point at the centre of a newly sized viewport.
-    fn pan_for_world_center(center: [f32; 2], width: u32, height: u32) -> [i32; 2] {
-        [
-            (width as f32 * 0.5 - center[0] * WRITING_ZOOM).round() as i32,
-            (height as f32 * 0.5 - center[1] * WRITING_ZOOM).round() as i32,
-        ]
-    }
-
-    fn tile_coords_for_screen_rect(&self, rect: PixelRect) -> Vec<TileCoord> {
-        if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
-            return Vec::new();
-        }
-
-        // PixelRect uses exclusive maxima. Integer Euclidean division gives
-        // floor-based tile coordinates even when the camera pan is negative.
-        let min_x = (i64::from(rect.x0) - i64::from(self.pan[0]))
-            .div_euclid(i64::from(TILE_SIZE_PX));
-        let min_y = (i64::from(rect.y0) - i64::from(self.pan[1]))
-            .div_euclid(i64::from(TILE_SIZE_PX));
-        let max_x = (i64::from(rect.x1) - 1 - i64::from(self.pan[0]))
-            .div_euclid(i64::from(TILE_SIZE_PX));
-        let max_y = (i64::from(rect.y1) - 1 - i64::from(self.pan[1]))
-            .div_euclid(i64::from(TILE_SIZE_PX));
-
-        let mut coords = Vec::new();
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                coords.push(TileCoord {
-                    x: x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                    y: y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                });
-            }
-        }
-        coords
-    }
-
-    fn transform(&self) -> Transform {
-        Transform::from_scale(self.zoom, self.zoom)
-            .post_translate(self.pan[0] as f32, self.pan[1] as f32)
-    }
-
-    fn update_cursor(&mut self, position: PhysicalPosition<f64>) {
-        self.cursor_screen = position;
-    }
-
-    fn pan_by(&mut self, dx: i32, dy: i32) {
-        self.pan[0] = self.pan[0].saturating_add(dx);
-        self.pan[1] = self.pan[1].saturating_add(dy);
-    }
-
-    fn screen_to_world(&self, pos: PhysicalPosition<f64>) -> [f32; 2] {
-        [
-            (pos.x as f32 - self.pan[0] as f32) / self.zoom,
-            (pos.y as f32 - self.pan[1] as f32) / self.zoom,
-        ]
-    }
-}
 
 #[derive(Default)]
 struct TileRenderer {
@@ -1480,7 +440,11 @@ impl TileRenderer {
 
         let bytes_to_free = cached_bytes - MAX_TILE_CACHE_BYTES;
         let required = bytes_to_free / TILE_BITMAP_BYTES
-            + if bytes_to_free % TILE_BITMAP_BYTES == 0 { 0 } else { 1 };
+            + if bytes_to_free % TILE_BITMAP_BYTES == 0 {
+                0
+            } else {
+                1
+            };
         let evict_count = required.min(self.eviction_candidates.len());
 
         if evict_count < self.eviction_candidates.len() {
@@ -1652,7 +616,12 @@ impl TileRenderer {
                 .frame_dimensions()
                 .map(|(width, height)| PixelRect::full(width, height));
             let visible_set: HashSet<TileCoord> = full
-                .map(|full| camera.tile_coords_for_screen_rect(full).into_iter().collect())
+                .map(|full| {
+                    camera
+                        .tile_coords_for_screen_rect(full)
+                        .into_iter()
+                        .collect()
+                })
                 .unwrap_or_else(|| visible_coords.into_iter().collect());
             self.evict_old_tiles(&visible_set);
         }
@@ -1673,7 +642,9 @@ struct Presenter {
 
 impl Presenter {
     fn frame_dimensions(&self) -> Option<(u32, u32)> {
-        self.frame_pixmap.as_ref().map(|frame| (frame.width(), frame.height()))
+        self.frame_pixmap
+            .as_ref()
+            .map(|frame| (frame.width(), frame.height()))
     }
 
     fn frame(&self) -> Option<&Pixmap> {
@@ -1720,39 +691,42 @@ impl Presenter {
         let mut damages = Vec::new();
         let padding = stroke.width * camera.zoom * 0.5 + 2.0;
 
-        let segment_rects = stroke.segments.iter().scan(stroke.start, |curve_start, segment| {
-            let start = *curve_start;
-            *curve_start = segment.end;
-            let min_x = start[0]
-                .min(segment.ctrl1[0])
-                .min(segment.ctrl2[0])
-                .min(segment.end[0]);
-            let min_y = start[1]
-                .min(segment.ctrl1[1])
-                .min(segment.ctrl2[1])
-                .min(segment.end[1]);
-            let max_x = start[0]
-                .max(segment.ctrl1[0])
-                .max(segment.ctrl2[0])
-                .max(segment.end[0]);
-            let max_y = start[1]
-                .max(segment.ctrl1[1])
-                .max(segment.ctrl2[1])
-                .max(segment.end[1]);
+        let segment_rects = stroke
+            .segments
+            .iter()
+            .scan(stroke.start, |curve_start, segment| {
+                let start = *curve_start;
+                *curve_start = segment.end;
+                let min_x = start[0]
+                    .min(segment.ctrl1[0])
+                    .min(segment.ctrl2[0])
+                    .min(segment.end[0]);
+                let min_y = start[1]
+                    .min(segment.ctrl1[1])
+                    .min(segment.ctrl2[1])
+                    .min(segment.end[1]);
+                let max_x = start[0]
+                    .max(segment.ctrl1[0])
+                    .max(segment.ctrl2[0])
+                    .max(segment.end[0]);
+                let max_y = start[1]
+                    .max(segment.ctrl1[1])
+                    .max(segment.ctrl2[1])
+                    .max(segment.end[1]);
 
-            // `scan` uses its outer `Option` to signal iterator termination.
-            // Wrap the optional rectangle in `Some` so an off-screen segment
-            // is skipped by `flatten()` rather than ending the scan early.
-            Some(PixelRect::from_bounds(
-                min_x * camera.zoom + camera.pan[0] as f32,
-                min_y * camera.zoom + camera.pan[1] as f32,
-                max_x * camera.zoom + camera.pan[0] as f32,
-                max_y * camera.zoom + camera.pan[1] as f32,
-                padding,
-                frame_width,
-                frame_height,
-            ))
-        });
+                // `scan` uses its outer `Option` to signal iterator termination.
+                // Wrap the optional rectangle in `Some` so an off-screen segment
+                // is skipped by `flatten()` rather than ending the scan early.
+                Some(PixelRect::from_bounds(
+                    min_x * camera.zoom + camera.pan[0] as f32,
+                    min_y * camera.zoom + camera.pan[1] as f32,
+                    max_x * camera.zoom + camera.pan[0] as f32,
+                    max_y * camera.zoom + camera.pan[1] as f32,
+                    padding,
+                    frame_width,
+                    frame_height,
+                ))
+            });
 
         coalesce_ordered(segment_rects.flatten(), &mut damages);
         damages
@@ -1772,38 +746,41 @@ impl Presenter {
         let stroke_padding = stroke.width * camera.zoom * 0.5 + 2.0;
         let preview_padding = preview_width * camera.zoom * 0.5 + 2.0;
 
-        let segment_rects = stroke.segments.iter().scan(stroke.start, |curve_start, segment| {
-            let start = *curve_start;
-            *curve_start = segment.end;
-            let min_x = start[0]
-                .min(segment.ctrl1[0])
-                .min(segment.ctrl2[0])
-                .min(segment.end[0]);
-            let min_y = start[1]
-                .min(segment.ctrl1[1])
-                .min(segment.ctrl2[1])
-                .min(segment.end[1]);
-            let max_x = start[0]
-                .max(segment.ctrl1[0])
-                .max(segment.ctrl2[0])
-                .max(segment.end[0]);
-            let max_y = start[1]
-                .max(segment.ctrl1[1])
-                .max(segment.ctrl2[1])
-                .max(segment.end[1]);
+        let segment_rects = stroke
+            .segments
+            .iter()
+            .scan(stroke.start, |curve_start, segment| {
+                let start = *curve_start;
+                *curve_start = segment.end;
+                let min_x = start[0]
+                    .min(segment.ctrl1[0])
+                    .min(segment.ctrl2[0])
+                    .min(segment.end[0]);
+                let min_y = start[1]
+                    .min(segment.ctrl1[1])
+                    .min(segment.ctrl2[1])
+                    .min(segment.end[1]);
+                let max_x = start[0]
+                    .max(segment.ctrl1[0])
+                    .max(segment.ctrl2[0])
+                    .max(segment.end[0]);
+                let max_y = start[1]
+                    .max(segment.ctrl1[1])
+                    .max(segment.ctrl2[1])
+                    .max(segment.end[1]);
 
-            // Keep scanning when a segment is outside the framebuffer; the
-            // inner `Option` is flattened away after `scan` has advanced state.
-            Some(PixelRect::from_bounds(
-                min_x * camera.zoom + camera.pan[0] as f32,
-                min_y * camera.zoom + camera.pan[1] as f32,
-                max_x * camera.zoom + camera.pan[0] as f32,
-                max_y * camera.zoom + camera.pan[1] as f32,
-                stroke_padding,
-                frame_width,
-                frame_height,
-            ))
-        });
+                // Keep scanning when a segment is outside the framebuffer; the
+                // inner `Option` is flattened away after `scan` has advanced state.
+                Some(PixelRect::from_bounds(
+                    min_x * camera.zoom + camera.pan[0] as f32,
+                    min_y * camera.zoom + camera.pan[1] as f32,
+                    max_x * camera.zoom + camera.pan[0] as f32,
+                    max_y * camera.zoom + camera.pan[1] as f32,
+                    stroke_padding,
+                    frame_width,
+                    frame_height,
+                ))
+            });
 
         let preview_rects = preview_points.windows(2).filter_map(|pair| {
             let a = pair[0];
@@ -1947,7 +924,8 @@ impl Presenter {
         if presented {
             self.damage_history.clear();
             self.pending_damage.clear();
-            self.pending_damage.push(PixelRect::full(width as u32, height as u32));
+            self.pending_damage
+                .push(PixelRect::full(width as u32, height as u32));
         }
         presented
     }
@@ -2070,484 +1048,13 @@ impl Presenter {
     fn mark_full_damage(&mut self) {
         if let Some(frame) = self.frame_pixmap.as_ref() {
             self.pending_damage.clear();
-            self.pending_damage.push(PixelRect::full(frame.width(), frame.height()));
+            self.pending_damage
+                .push(PixelRect::full(frame.width(), frame.height()));
         }
         self.damage_history.clear();
     }
-
 }
 
-// --- Background autosave worker ---
-
-enum AutosaveCommand {
-    Write {
-        request_id: u64,
-        path: PathBuf,
-        bytes: Vec<u8>,
-        replace_existing: bool,
-    },
-    Shutdown,
-}
-
-struct AutosaveCompletion {
-    request_id: u64,
-    result: Result<(), String>,
-}
-
-struct AutosaveWorker {
-    command_sender: Sender<AutosaveCommand>,
-    completion_receiver: Receiver<AutosaveCompletion>,
-    join_handle: Option<JoinHandle<()>>,
-}
-
-impl AutosaveWorker {
-    fn spawn(proxy: EventLoopProxy) -> std::io::Result<Self> {
-        let (command_sender, command_receiver) = mpsc::channel();
-        let (completion_sender, completion_receiver) = mpsc::channel();
-
-        let join_handle = thread::Builder::new()
-            .name("mathcanvas-autosave".to_owned())
-            .spawn(move || {
-                while let Ok(command) = command_receiver.recv() {
-                    match command {
-                        AutosaveCommand::Write { request_id, path, bytes, replace_existing } => {
-                            let result = write_file_atomically(&path, &bytes, replace_existing)
-                                .map_err(|error| error.to_string());
-                            let _ = completion_sender.send(AutosaveCompletion {
-                                request_id,
-                                result,
-                            });
-                            // Winit 0.31 coalesces proxy wake-ups. The app drains
-                            // all queued completion messages in proxy_wake_up().
-                            proxy.wake_up();
-                        }
-                        AutosaveCommand::Shutdown => break,
-                    }
-                }
-            })?;
-
-        Ok(Self {
-            command_sender,
-            completion_receiver,
-            join_handle: Some(join_handle),
-        })
-    }
-
-    fn shutdown_and_join(&mut self) -> Result<(), String> {
-        let send_result = self
-            .command_sender
-            .send(AutosaveCommand::Shutdown)
-            .map_err(|_| "autosave worker stopped before shutdown".to_owned());
-        let join_result = if let Some(join_handle) = self.join_handle.take() {
-            join_handle
-                .join()
-                .map_err(|_| "autosave worker thread panicked".to_owned())
-        } else {
-            Ok(())
-        };
-
-        send_result.and(join_result)
-    }
-}
-
-impl Drop for AutosaveWorker {
-    fn drop(&mut self) {
-        // Also join on unexpected event-loop exit so the worker never outlives
-        // the application object. Normal window close has already joined it.
-        if let Some(join_handle) = self.join_handle.take() {
-            let _ = self.command_sender.send(AutosaveCommand::Shutdown);
-            let _ = join_handle.join();
-        }
-    }
-}
-
-fn write_file_atomically(destination: &FsPath, bytes: &[u8], replace_existing: bool) -> std::io::Result<()> {
-    let parent = destination
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| FsPath::new("."));
-    let file_name = destination.file_name().ok_or_else(|| {
-        std::io::Error::new(std::io::ErrorKind::InvalidInput, "document path has no filename")
-    })?;
-
-    // Create a unique temporary file beside the destination. Keeping it in the
-    // same directory ensures the final rename stays on the same filesystem.
-    let (temporary_path, mut temporary_file) = loop {
-        let counter = TEMP_FILE_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let mut temporary_name = OsString::from(file_name);
-        temporary_name.push(format!(".{}.{}.tmp", std::process::id(), counter));
-        let candidate = parent.join(temporary_name);
-
-        match OpenOptions::new().write(true).create_new(true).open(&candidate) {
-            Ok(file) => break (candidate, file),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        }
-    };
-
-    let write_result = temporary_file
-        .write_all(bytes)
-        .and_then(|()| temporary_file.sync_all());
-    drop(temporary_file);
-
-    if let Err(error) = write_result {
-        let _ = fs::remove_file(&temporary_path);
-        return Err(error);
-    }
-
-    if replace_existing {
-        if let Err(error) = fs::rename(&temporary_path, destination) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(error);
-        }
-    } else {
-        // Save As must never replace a file which appeared after path
-        // validation. A same-directory hard link installs the fully-written
-        // temporary inode atomically and fails when the destination exists.
-        if let Err(error) = fs::hard_link(&temporary_path, destination) {
-            let _ = fs::remove_file(&temporary_path);
-            return Err(error);
-        }
-        // The destination now owns the complete file. Failure to remove this
-        // extra temporary name is harmless to the document itself.
-        let _ = fs::remove_file(&temporary_path);
-    }
-
-    Ok(())
-}
-
-#[derive(Default)]
-struct AutosaveState {
-    path: Option<PathBuf>,
-    dirty: bool,
-    deadline: Option<Instant>,
-    save_in_progress: bool,
-    in_flight_id: Option<u64>,
-    initial_save_request: Option<u64>,
-    next_request_id: u64,
-}
-
-impl AutosaveState {
-    fn mark_dirty(&mut self) {
-        if self.dirty {
-            return;
-        }
-        self.dirty = true;
-        if self.path.is_some() {
-            self.deadline = Some(Instant::now() + AUTOSAVE_INTERVAL);
-        }
-    }
-}
-
-// The command bar is intentionally tiny: winit handles text input and a
-// built-in 8x8 bitmap font is painted directly into a small framebuffer strip.
-// It has no document/rendering dependencies and is only drawn while active.
-#[derive(Default)]
-struct CommandBar {
-    active: bool,
-    input: String,
-    cursor: usize,
-    preedit: String,
-    message: Option<String>,
-}
-
-impl CommandBar {
-    fn insert_text(&mut self, text: &str) -> bool {
-        let remaining = COMMAND_MAX_INPUT_BYTES.saturating_sub(self.input.len());
-        if remaining == 0 || text.is_empty() {
-            return false;
-        }
-
-        // Common text input contains no control characters. Insert its largest
-        // UTF-8-safe prefix directly, avoiding a temporary String per keystroke.
-        if !text.chars().any(char::is_control) {
-            let mut accepted_len = 0;
-            for character in text.chars() {
-                let next_len = accepted_len + character.len_utf8();
-                if next_len > remaining {
-                    break;
-                }
-                accepted_len = next_len;
-            }
-            if accepted_len == 0 {
-                return false;
-            }
-            self.input.insert_str(self.cursor, &text[..accepted_len]);
-            self.cursor += accepted_len;
-            self.message = None;
-            return true;
-        }
-
-        // IME commits containing control characters use this filtering path.
-        let mut filtered = String::new();
-        for character in text.chars().filter(|character| !character.is_control()) {
-            if filtered.len() + character.len_utf8() > remaining {
-                break;
-            }
-            filtered.push(character);
-        }
-        if filtered.is_empty() {
-            return false;
-        }
-        self.input.insert_str(self.cursor, &filtered);
-        self.cursor += filtered.len();
-        self.message = None;
-        true
-    }
-
-    fn backspace(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        let previous = self.input[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        self.input.drain(previous..self.cursor);
-        self.cursor = previous;
-        self.message = None;
-        true
-    }
-
-    // Ctrl+Backspace removes preceding whitespace and then the preceding
-    // non-whitespace run. All indices are UTF-8 character boundaries.
-    fn backspace_word(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        let mut start = self.cursor;
-        while let Some((index, character)) = self.input[..start].char_indices().next_back() {
-            if !character.is_whitespace() {
-                break;
-            }
-            start = index;
-        }
-        while let Some((index, character)) = self.input[..start].char_indices().next_back() {
-            if character.is_whitespace() {
-                break;
-            }
-            start = index;
-        }
-        if start == self.cursor {
-            return false;
-        }
-        self.input.drain(start..self.cursor);
-        self.cursor = start;
-        self.message = None;
-        true
-    }
-
-    fn delete_forward(&mut self) -> bool {
-        if self.cursor >= self.input.len() {
-            return false;
-        }
-        let next = self.input[self.cursor..]
-            .chars()
-            .next()
-            .map(|ch| self.cursor + ch.len_utf8())
-            .unwrap_or(self.cursor);
-        self.input.drain(self.cursor..next);
-        self.message = None;
-        true
-    }
-
-    fn move_left(&mut self) -> bool {
-        if self.cursor == 0 {
-            return false;
-        }
-        self.cursor = self.input[..self.cursor]
-            .char_indices()
-            .next_back()
-            .map(|(index, _)| index)
-            .unwrap_or(0);
-        true
-    }
-
-    fn move_right(&mut self) -> bool {
-        if self.cursor >= self.input.len() {
-            return false;
-        }
-        self.cursor = self.input[self.cursor..]
-            .chars()
-            .next()
-            .map(|ch| self.cursor + ch.len_utf8())
-            .unwrap_or(self.input.len());
-        true
-    }
-
-    fn reset(&mut self) {
-        self.active = false;
-        self.input.clear();
-        self.cursor = 0;
-        self.preedit.clear();
-        self.message = None;
-    }
-}
-
-fn command_bar_rect(width: u32, height: u32) -> PixelRect {
-    let bar_height = height.min(COMMAND_BAR_HEIGHT);
-    PixelRect {
-        x0: 0,
-        y0: height.saturating_sub(bar_height),
-        x1: width,
-        y1: height,
-    }
-}
-
-fn fill_pixmap_rect(pixmap: &mut Pixmap, rect: PixelRect, color: [u8; 4]) {
-    let width = pixmap.width() as usize;
-    let height = pixmap.height() as usize;
-    let x0 = (rect.x0 as usize).min(width);
-    let x1 = (rect.x1 as usize).min(width);
-    let y0 = (rect.y0 as usize).min(height);
-    let y1 = (rect.y1 as usize).min(height);
-    let data = pixmap.data_mut();
-    for y in y0..y1 {
-        for x in x0..x1 {
-            let index = (y * width + x) * 4;
-            data[index..index + 4].copy_from_slice(&color);
-        }
-    }
-}
-
-fn draw_bitmap_text(
-    pixmap: &mut Pixmap,
-    text: &str,
-    x: i32,
-    y: i32,
-    scale: u32,
-    color: [u8; 4],
-    clip: PixelRect,
-) {
-    let width = pixmap.width() as usize;
-    let height = pixmap.height() as usize;
-    let clip_x0 = clip.x0 as i32;
-    let clip_x1 = clip.x1 as i32;
-    let clip_y0 = clip.y0 as i32;
-    let clip_y1 = clip.y1 as i32;
-    let scale = scale.max(1) as i32;
-    let data = pixmap.data_mut();
-
-    for (character_index, character) in text.chars().enumerate() {
-        let glyph = BASIC_FONTS
-            .get(character)
-            .or_else(|| LATIN_FONTS.get(character))
-            .unwrap_or_else(|| BASIC_FONTS.get('?').unwrap_or([0; 8]));
-        let glyph_x = x + character_index as i32 * (8 * scale + scale);
-
-        for (row, bits) in glyph.iter().enumerate() {
-            for column in 0..8 {
-                if *bits & (1_u8 << column) == 0 {
-                    continue;
-                }
-                for dy in 0..scale {
-                    let py = y + row as i32 * scale + dy;
-                    if py < clip_y0 || py >= clip_y1 || py < 0 || py >= height as i32 {
-                        continue;
-                    }
-                    for dx in 0..scale {
-                        let px = glyph_x + column * scale + dx;
-                        if px < clip_x0 || px >= clip_x1 || px < 0 || px >= width as i32 {
-                            continue;
-                        }
-                        let index = (py as usize * width + px as usize) * 4;
-                        data[index..index + 4].copy_from_slice(&color);
-                    }
-                }
-            }
-        }
-    }
-}
-
-fn draw_command_bar(pixmap: &mut Pixmap, command_bar: &CommandBar) -> PixelRect {
-    let width = pixmap.width();
-    let height = pixmap.height();
-    let rect = command_bar_rect(width, height);
-    fill_pixmap_rect(pixmap, rect, [27, 30, 37, 255]);
-
-    if rect.y0 < rect.y1 {
-        fill_pixmap_rect(
-            pixmap,
-            PixelRect { x0: rect.x0, y0: rect.y0, x1: rect.x1, y1: rect.y0.saturating_add(1) },
-            [82, 96, 116, 255],
-        );
-    }
-
-    let text_y = rect.y0 as i32 + 8;
-    let prefix_x = 14;
-    draw_bitmap_text(
-        pixmap,
-        ":",
-        prefix_x,
-        text_y,
-        COMMAND_FONT_SCALE,
-        [132, 184, 255, 255],
-        rect,
-    );
-
-    let text_x = 34_i32;
-    let cursor_columns = command_bar.input[..command_bar.cursor].chars().count();
-    let cursor_offset = cursor_columns.saturating_mul(COMMAND_GLYPH_ADVANCE);
-    let available_width = width.saturating_sub(text_x.max(0) as u32 + 16) as usize;
-    let scroll = cursor_offset.saturating_sub(available_width.saturating_sub(COMMAND_GLYPH_ADVANCE));
-
-    draw_bitmap_text(
-        pixmap,
-        &command_bar.input,
-        text_x - scroll as i32,
-        text_y,
-        COMMAND_FONT_SCALE,
-        [226, 231, 239, 255],
-        rect,
-    );
-
-    if !command_bar.preedit.is_empty() {
-        let preedit_x = text_x + cursor_offset as i32 - scroll as i32;
-        draw_bitmap_text(
-            pixmap,
-            &command_bar.preedit,
-            preedit_x,
-            text_y,
-            COMMAND_FONT_SCALE,
-            [150, 210, 220, 255],
-            rect,
-        );
-    }
-
-    let cursor_x = text_x + cursor_offset as i32 - scroll as i32;
-    fill_pixmap_rect(
-        pixmap,
-        PixelRect {
-            x0: cursor_x.max(rect.x0 as i32) as u32,
-            y0: rect.y0.saturating_add(8),
-            x1: (cursor_x + 2).max(rect.x0 as i32).min(rect.x1 as i32) as u32,
-            y1: rect.y0.saturating_add(25).min(rect.y1),
-        },
-        [132, 184, 255, 255],
-    );
-
-    let hint = command_bar
-        .message
-        .as_deref()
-        .unwrap_or("saveas <relative-path>    Enter: run    Esc: cancel");
-    let hint_color = if command_bar.message.is_some() {
-        [255, 145, 128, 255]
-    } else {
-        [145, 154, 168, 255]
-    };
-    draw_bitmap_text(
-        pixmap,
-        hint,
-        14,
-        rect.y0 as i32 + 32,
-        1,
-        hint_color,
-        rect,
-    );
-
-    rect
-}
 
 // --- Application & Two-Stage Rendering State ---
 
@@ -2651,9 +1158,9 @@ impl MathCanvasApp {
     // Serialize a consistent byte snapshot on the main thread. The viewport
     // centre is piggybacked on this save and does not create its own save event.
     fn serialize_snapshot_for_save(&self) -> Result<Vec<u8>, String> {
-        let view_center = self
-            .writing_view_center_world()
-            .ok_or_else(|| "cannot determine viewport centre before the window is initialized".to_owned())?;
+        let view_center = self.writing_view_center_world().ok_or_else(|| {
+            "cannot determine viewport centre before the window is initialized".to_owned()
+        })?;
         self.document
             .serialize_for_save(view_center)
             .map_err(|error| error.to_string())
@@ -2710,11 +1217,9 @@ impl MathCanvasApp {
             // surrounding-text, or hint metadata. An empty capability set
             // preserves the old IME-enable behavior without advertising
             // metadata that we do not actually supply.
-            let enable_request = ImeEnableRequest::new(
-                ImeCapabilities::new(),
-                ImeRequestData::default(),
-            )
-            .expect("empty IME capabilities and request data are compatible");
+            let enable_request =
+                ImeEnableRequest::new(ImeCapabilities::new(), ImeRequestData::default())
+                    .expect("empty IME capabilities and request data are compatible");
             ImeRequest::Enable(enable_request)
         } else {
             ImeRequest::Disable
@@ -2833,15 +1338,15 @@ impl MathCanvasApp {
 
     fn execute_command_bar(&mut self) {
         let line = self.command_bar.input.trim().to_owned();
-        let command_end = line
-            .find(char::is_whitespace)
-            .unwrap_or(line.len());
+        let command_end = line.find(char::is_whitespace).unwrap_or(line.len());
         let command = &line[..command_end];
         let argument = line[command_end..].trim();
 
         let result = match command {
             "saveas" => self.save_as_document(argument),
-            _ => Err("unknown command; available command: :saveas <relative-document-path>".to_owned()),
+            _ => Err(
+                "unknown command; available command: :saveas <relative-document-path>".to_owned(),
+            ),
         };
 
         match result {
@@ -3015,23 +1520,20 @@ impl MathCanvasApp {
         // safe. Otherwise an initial no-clobber failure could be followed by a
         // final save that overwrites a file which appeared at the destination.
         if let Some(initial_request) = self.autosave.initial_save_request {
-            let initial_result = self
-                .autosave_worker
-                .as_ref()
-                .and_then(|worker| {
-                    loop {
-                        match worker.completion_receiver.recv() {
-                            Ok(completion) if completion.request_id == initial_request => {
-                                break Some(completion.result);
-                            }
-                            // There should be no other outstanding request while
-                            // the initial Save As is in flight, but ignore any
-                            // unrelated stale completion defensively.
-                            Ok(_) => continue,
-                            Err(_) => break None,
+            let initial_result = self.autosave_worker.as_ref().and_then(|worker| {
+                loop {
+                    match worker.completion_receiver.recv() {
+                        Ok(completion) if completion.request_id == initial_request => {
+                            break Some(completion.result);
                         }
+                        // There should be no other outstanding request while
+                        // the initial Save As is in flight, but ignore any
+                        // unrelated stale completion defensively.
+                        Ok(_) => continue,
+                        Err(_) => break None,
                     }
-                });
+                }
+            });
 
             self.autosave.initial_save_request = None;
             self.autosave.save_in_progress = false;
@@ -3063,10 +1565,9 @@ impl MathCanvasApp {
         let mut awaited_request = None;
         let mut final_snapshot_queued = false;
 
-        if let (Some(path), Some(worker)) = (
-            self.autosave.path.clone(),
-            self.autosave_worker.as_ref(),
-        ) {
+        if let (Some(path), Some(worker)) =
+            (self.autosave.path.clone(), self.autosave_worker.as_ref())
+        {
             match self.serialize_snapshot_for_save() {
                 Ok(bytes) => {
                     let request_id = self.autosave.next_request_id;
@@ -3168,7 +1669,6 @@ impl MathCanvasApp {
         );
     }
 
-
     // Pan the canvas in screen-space increments using H/J/K/L. A page jump
     // covers most of the viewport while retaining overlap with the previous
     // view; Shift turns it into a smaller viewport-relative nudge. These
@@ -3194,7 +1694,7 @@ impl MathCanvasApp {
         // Camera pan translates canvas content in the opposite direction,
         // so the transform delta is intentionally inverted here.
         let (dx, dy) = match key {
-            'h' => (step_x, 0),   // viewport left; content moves right
+            'h' => (step_x, 0),  // viewport left; content moves right
             'j' => (0, -step_y), // viewport down; content moves up
             'k' => (0, step_y),  // viewport up; content moves down
             'l' => (-step_x, 0), // viewport right; content moves left
@@ -3231,10 +1731,7 @@ impl MathCanvasApp {
 
     // Avoid re-arming the platform timer when the effective control flow did
     // not change. In particular, repeated input events share one fixed deadline.
-    fn set_control_flow_if_changed(
-        event_loop: &dyn ActiveEventLoop,
-        control_flow: ControlFlow,
-    ) {
+    fn set_control_flow_if_changed(event_loop: &dyn ActiveEventLoop, control_flow: ControlFlow) {
         if event_loop.control_flow() != control_flow {
             event_loop.set_control_flow(control_flow);
         }
@@ -3324,13 +1821,8 @@ impl MathCanvasApp {
             document.for_each_stroke_render_data_intersecting(
                 query_bounds,
                 |stroke_id, stroke, _path| {
-                    if stroke_touched_by_eraser(
-                        stroke,
-                        from,
-                        to,
-                        eraser_radius,
-                        flatness_tolerance,
-                    ) {
+                    if stroke_touched_by_eraser(stroke, from, to, eraser_radius, flatness_tolerance)
+                    {
                         removed_ids.insert(stroke_id);
                         for stroke_damage in presenter.stroke_damage_rects(stroke, camera) {
                             add_damage_rect(&mut damages, stroke_damage);
@@ -3614,7 +2106,6 @@ impl MathCanvasApp {
         }
     }
 
-
     fn render(&mut self) -> bool {
         self.presenter.render(&self.interaction.mode)
     }
@@ -3661,10 +2152,8 @@ impl MathCanvasApp {
 
         // The canonical frame is recomposited only outside the temporary
         // pan preview. A drawing preview is replayed afterwards.
-        let camera_preview_active = matches!(
-            &self.interaction.mode,
-            InteractionMode::Panning { .. }
-        );
+        let camera_preview_active =
+            matches!(&self.interaction.mode, InteractionMode::Panning { .. });
         if !camera_preview_active {
             if self.tile_renderer.frame_is_dirty() {
                 self.rebuild_frame_from_tiles();
@@ -3683,7 +2172,9 @@ impl MathCanvasApp {
             }
         }
         if self.command_bar.active {
-            if let (Some(rect), Some(frame)) = (self.command_bar_region(), self.presenter.frame_mut()) {
+            if let (Some(rect), Some(frame)) =
+                (self.command_bar_region(), self.presenter.frame_mut())
+            {
                 draw_command_bar(frame, &self.command_bar);
                 self.presenter.add_damage(rect);
             }
@@ -3859,15 +2350,19 @@ impl ApplicationHandler for MathCanvasApp {
                                 self.refresh_command_bar();
                             }
                         }
-                        Ime::Enabled => {},
+                        Ime::Enabled => {}
                         _ => {}
                     }
                 }
             }
             WindowEvent::KeyboardInput {
-                event: KeyEvent {
-                    logical_key, state, text, ..
-                },
+                event:
+                    KeyEvent {
+                        logical_key,
+                        state,
+                        text,
+                        ..
+                    },
                 ..
             } => {
                 let pressed = state == ElementState::Pressed;
@@ -3936,8 +2431,15 @@ impl ApplicationHandler for MathCanvasApp {
                     }
                     Key::Character(ref c)
                         if pressed
-                            && (c == "1" || c == "2" || c == "3" || c == "4" || c == "5"
-                                || c == "6" || c == "7" || c == "8" || c == "9") =>
+                            && (c == "1"
+                                || c == "2"
+                                || c == "3"
+                                || c == "4"
+                                || c == "5"
+                                || c == "6"
+                                || c == "7"
+                                || c == "8"
+                                || c == "9") =>
                     {
                         let palette_index = match c.as_str() {
                             "1" => 0,
@@ -3966,7 +2468,10 @@ impl ApplicationHandler for MathCanvasApp {
                         if let Some(removed_stroke) = self.document.pop_last_stroke() {
                             self.mark_document_dirty();
                             self.tile_renderer.invalidate_bounds(removed_stroke.bounds);
-                            for damage in self.presenter.stroke_damage_rects(&removed_stroke, &self.camera) {
+                            for damage in self
+                                .presenter
+                                .stroke_damage_rects(&removed_stroke, &self.camera)
+                            {
                                 self.add_pending_tile_damage(damage);
                             }
 
@@ -4064,7 +2569,10 @@ impl ApplicationHandler for MathCanvasApp {
                     }
                     ElementState::Released
                         if is_primary_press
-                            && matches!(&self.interaction.mode, InteractionMode::Drawing { .. }) =>
+                            && matches!(
+                                &self.interaction.mode,
+                                InteractionMode::Drawing { .. }
+                            ) =>
                     {
                         let InteractionMode::Drawing { points, color, .. } =
                             std::mem::replace(&mut self.interaction.mode, InteractionMode::Idle)
@@ -4072,8 +2580,8 @@ impl ApplicationHandler for MathCanvasApp {
                             unreachable!("drawing interaction changed during commit");
                         };
 
-                        let epsilon =
-                            (STROKE_SAMPLE_DISTANCE_PX * STROKE_SIMPLIFICATION_RATIO) / self.camera.zoom;
+                        let epsilon = (STROKE_SAMPLE_DISTANCE_PX * STROKE_SIMPLIFICATION_RATIO)
+                            / self.camera.zoom;
                         let stroke = if self.interaction.inputs.shift {
                             let Some(&start) = points.first() else {
                                 return;
@@ -4233,157 +2741,7 @@ impl ApplicationHandler for MathCanvasApp {
         }
     }
 }
-fn resolve_save_as_document_path(argument: &OsStr) -> Result<(PathBuf, bool), String> {
-    let relative_path = FsPath::new(argument);
-    if relative_path.as_os_str().is_empty() || relative_path.is_absolute() {
-        return Err("document path must be a non-empty relative path".to_owned());
-    }
-    if relative_path
-        .components()
-        .any(|component| !matches!(component, Component::Normal(_)))
-    {
-        return Err("document path cannot contain '.', '..', or root components".to_owned());
-    }
 
-    let mut relative_path = relative_path.to_path_buf();
-    match relative_path.extension() {
-        None => {
-            relative_path.set_extension(DOCUMENT_EXTENSION);
-        }
-        Some(extension) if extension == OsStr::new(DOCUMENT_EXTENSION) => {}
-        Some(_) => {
-            return Err(format!(
-                "document extension must be .{DOCUMENT_EXTENSION} (or omitted)"
-            ));
-        }
-    }
-
-    let file_name = relative_path
-        .file_name()
-        .ok_or_else(|| "document path must include a filename".to_owned())?;
-    let home = std::env::var_os("HOME")
-        .ok_or_else(|| "HOME is not set; cannot determine the document storage directory".to_owned())?;
-    let storage_root = PathBuf::from(home).join(DOCUMENT_STORAGE_DIR);
-    fs::create_dir_all(&storage_root)
-        .map_err(|error| format!("could not create {}: {error}", storage_root.display()))?;
-    let canonical_root = fs::canonicalize(&storage_root)
-        .map_err(|error| format!("could not resolve {}: {error}", storage_root.display()))?;
-
-    let relative_parent = relative_path
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| FsPath::new(""));
-    let requested_parent = canonical_root.join(relative_parent);
-    fs::create_dir_all(&requested_parent)
-        .map_err(|error| format!("could not create document directory: {error}"))?;
-    let canonical_parent = fs::canonicalize(&requested_parent)
-        .map_err(|error| format!("could not resolve document directory: {error}"))?;
-
-    // Reject directory symlinks which would otherwise let a relative name
-    // escape the dedicated storage root.
-    if !canonical_parent.starts_with(&canonical_root) {
-        return Err(format!("document path resolves outside ~/{}", DOCUMENT_STORAGE_DIR));
-    }
-
-    let destination = canonical_parent.join(file_name);
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "{} is a symbolic link; document symlinks are not supported",
-            destination.display()
-        )),
-        Ok(metadata) if !metadata.is_file() => Err(format!(
-            "{} exists but is not a regular file",
-            destination.display()
-        )),
-        Ok(_) => Ok((destination, true)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((destination, false)),
-        Err(error) => Err(format!("could not inspect document path: {error}")),
-    }
-}
-
-// Resolve a command-line argument as a real filesystem path. Unlike :saveas,
-// command-line paths are not rooted under DOCUMENT_STORAGE_DIR: absolute paths
-// remain absolute, relative paths are relative to the process working directory,
-// and a leading ~/ is expanded using the current user's home directory.
-fn resolve_command_line_document_path(argument: &OsStr) -> Result<(PathBuf, bool), String> {
-    let requested = FsPath::new(argument);
-    if requested.as_os_str().is_empty() {
-        return Err("document path must not be empty".to_owned());
-    }
-
-    let starts_with_home_marker = requested
-        .components()
-        .next()
-        .is_some_and(|component| component == Component::Normal(OsStr::new("~")));
-    let expanded = if starts_with_home_marker {
-        let remainder = requested
-            .strip_prefix("~")
-            .map_err(|error| format!("could not expand home-relative path: {error}"))?;
-        if remainder.as_os_str().is_empty() {
-            return Err("a home directory is not a document path; include a filename after ~/".to_owned());
-        }
-        let home = std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .ok_or_else(|| "HOME is not set; cannot expand ~/ in document path".to_owned())?;
-        PathBuf::from(home).join(remainder)
-    } else if requested.is_absolute() {
-        requested.to_path_buf()
-    } else {
-        std::env::current_dir()
-            .map_err(|error| format!("could not determine current directory: {error}"))?
-            .join(requested)
-    };
-
-    let mut expanded = expanded;
-    match expanded.extension() {
-        None => {
-            expanded.set_extension(DOCUMENT_EXTENSION);
-        }
-        Some(extension) if extension == OsStr::new(DOCUMENT_EXTENSION) => {}
-        Some(_) => {
-            return Err(format!(
-                "document extension must be .{DOCUMENT_EXTENSION} (or omitted)"
-            ));
-        }
-    }
-
-    let file_name = expanded
-        .file_name()
-        .ok_or_else(|| "document path must include a filename".to_owned())?;
-    let parent = expanded
-        .parent()
-        .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or_else(|| FsPath::new("."));
-
-    // Create missing parent directories, matching :saveas behaviour, but do
-    // not constrain the resulting path to the application's default save root.
-    fs::create_dir_all(parent)
-        .map_err(|error| format!("could not create document directory {}: {error}", parent.display()))?;
-    let canonical_parent = fs::canonicalize(parent)
-        .map_err(|error| format!("could not resolve document directory {}: {error}", parent.display()))?;
-    let destination = canonical_parent.join(file_name);
-
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(format!(
-            "{} is a symbolic link; document symlinks are not supported",
-            destination.display()
-        )),
-        Ok(metadata) if !metadata.is_file() => Err(format!(
-            "{} exists but is not a regular file",
-            destination.display()
-        )),
-        Ok(_) => Ok((destination, true)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok((destination, false)),
-        Err(error) => Err(format!("could not inspect document path: {error}")),
-    }
-}
-
-fn load_document(path: &FsPath) -> Result<(Document, Option<[f32; 2]>), String> {
-    let bytes = fs::read(path)
-        .map_err(|error| format!("could not read {}: {error}", path.display()))?;
-    Document::deserialize_from_bytes(&bytes)
-        .map_err(|error| format!("could not load {}: {error}", path.display()))
-}
 
 fn main() {
     let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
@@ -4396,12 +2754,14 @@ fn main() {
 
     if arguments.len() > 1 {
         SHOW_ERRORS_ON_STDERR.store(true, Ordering::Relaxed);
-        error_log!("usage: mathcanvas [--foreground] [document-path] (absolute or relative to the current directory)");
+        error_log!(
+            "usage: mathcanvas [--foreground] [document-path] (absolute or relative to the current directory)"
+        );
         std::process::exit(2);
     }
 
-    let already_detached = std::env::var_os(INTERNAL_DETACHED_ENV)
-        .is_some_and(|value| value == OsStr::new("1"));
+    let already_detached =
+        std::env::var_os(INTERNAL_DETACHED_ENV).is_some_and(|value| value == OsStr::new("1"));
     let terminal_attached = standard_streams_are_terminal();
     let show_errors_on_stderr = force_foreground || (terminal_attached && !already_detached);
     SHOW_ERRORS_ON_STDERR.store(show_errors_on_stderr, Ordering::Relaxed);
@@ -4456,12 +2816,8 @@ fn main() {
 
     let event_loop = EventLoop::new().unwrap();
     let proxy = event_loop.create_proxy();
-    let app = match MathCanvasApp::new(
-        document,
-        document_path.clone(),
-        initial_view_center,
-        proxy,
-    ) {
+    let app = match MathCanvasApp::new(document, document_path.clone(), initial_view_center, proxy)
+    {
         Ok(app) => app,
         Err(error) => {
             error_log!("could not start autosave worker: {error}");
@@ -4471,7 +2827,10 @@ fn main() {
 
     if let Some(_path) = document_path {
         if loaded_existing_document {
-            debug_log!("[math-canvas] loaded {}; autosaving enabled", _path.display());
+            debug_log!(
+                "[math-canvas] loaded {}; autosaving enabled",
+                _path.display()
+            );
         } else {
             debug_log!(
                 "[math-canvas] new document; autosaving to {} after the first edit",
