@@ -4,6 +4,7 @@
 | Keybind | Action |
 | :--- | :--- |
 | `z` | Undo |
+| `shift` + `z` | Redo |
 | `e` | Erase strokes |
 | `i` | Invert contrast |
 | `shift` | Hold to draw straight line |
