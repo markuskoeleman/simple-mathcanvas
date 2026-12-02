@@ -1,3 +1,4 @@
+pub mod application_handler;
 pub mod camera;
 pub mod command_bar;
 pub mod damage;
@@ -7,30 +8,26 @@ pub mod interaction;
 pub mod persistence;
 pub mod presenter;
 pub mod tile_renderer;
-pub mod application_handler;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
+use crate::app::document::VectorStroke;
 
 use tiny_skia::Color;
 use winit::cursor::{Cursor, CursorIcon, CustomCursorSource};
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{Key, NamedKey};
-use winit::window::{
-    ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window
-};
+use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestData, Window};
 
 use crate::app::camera::{Camera, CameraSnapshot, ViewMode};
 use crate::app::command_bar::{CommandBar, command_bar_rect, draw_command_bar};
 use crate::app::damage::add_damage_rect;
 use crate::app::document::Document;
-use crate::app::geometry::{
-    ERASER_FLATNESS_PX, stroke_touched_by_eraser,
-};
+use crate::app::geometry::{ERASER_FLATNESS_PX, stroke_touched_by_eraser};
 use crate::app::interaction::{Interaction, InteractionMode, STROKE_PALETTE};
 use crate::app::persistence::{
     AUTOSAVE_INTERVAL, AutosaveCommand, AutosaveCompletion, AutosaveState, AutosaveWorker,
@@ -836,8 +833,8 @@ impl MathCanvasApp {
             return false;
         }
 
-        for stroke in self.document.remove_strokes(&removed_ids) {
-            self.tile_renderer.invalidate_bounds(stroke.bounds);
+        for bounds in self.document.erase_strokes(&removed_ids) {
+            self.tile_renderer.invalidate_bounds(bounds);
         }
         self.mark_document_dirty();
         for damage in damages {
@@ -1189,6 +1186,50 @@ impl MathCanvasApp {
                 self.disable_ime_after_redraw = false;
                 self.set_command_bar_ime_enabled(false);
             }
+        }
+    }
+
+    fn apply_history(&mut self, redo: bool) {
+        // Do not change the document in the middle of a drawing, erasing, or pan gesture.
+        if !matches!(&self.interaction.mode, InteractionMode::Idle) {
+            return;
+        }
+
+        let (changed, changed_bounds, damage_rects) = {
+            let presenter = &self.presenter;
+            let camera = &self.camera;
+            let mut changed_bounds = Vec::new();
+            let mut damage_rects = Vec::new();
+
+            let mut on_change = |stroke: &VectorStroke| {
+                changed_bounds.push(stroke.bounds);
+                damage_rects.extend(presenter.stroke_damage_rects(stroke, camera));
+            };
+
+            let changed = if redo {
+                self.document.redo(&mut on_change)
+            } else {
+                self.document.undo(&mut on_change)
+            };
+
+            (changed, changed_bounds, damage_rects)
+        };
+
+        if !changed {
+            return;
+        }
+
+        self.mark_document_dirty();
+        for bounds in changed_bounds {
+            self.tile_renderer.invalidate_bounds(bounds);
+        }
+        for damage in damage_rects {
+            self.add_pending_tile_damage(damage);
+        }
+
+        self.schedule_redraw();
+        if let Some(window) = &self.window {
+            window.request_redraw();
         }
     }
 }

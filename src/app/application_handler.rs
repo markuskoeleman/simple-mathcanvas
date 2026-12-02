@@ -4,21 +4,15 @@ use std::time::Instant;
 
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
-use winit::event::{
-    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, WindowEvent,
-};
+use winit::event::{ButtonSource, ElementState, Ime, KeyEvent, MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
 
 use super::MathCanvasApp;
 use super::document::VectorStroke;
-use super::geometry::{
-    STROKE_SAMPLE_DISTANCE_PX,
-    STROKE_SIMPLIFICATION_RATIO,
-};
+use super::geometry::{STROKE_SAMPLE_DISTANCE_PX, STROKE_SIMPLIFICATION_RATIO};
 use super::interaction::{HeldInputs, InteractionMode};
-
 
 impl ApplicationHandler for MathCanvasApp {
     fn can_create_surfaces(&mut self, event_loop: &dyn ActiveEventLoop) {
@@ -128,6 +122,10 @@ impl ApplicationHandler for MathCanvasApp {
                     // The viewport changed, so commit the last displayed pan
                     // offset before canceling any gesture-local state.
                     self.settle_pan_interaction();
+
+                    if matches!(&self.interaction.mode, InteractionMode::Erasing) {
+                        self.document.finish_erase();
+                    }
                     self.interaction.mode = InteractionMode::Idle;
                     self.redraw_wanted = false;
 
@@ -211,15 +209,19 @@ impl ApplicationHandler for MathCanvasApp {
                     return;
                 }
 
+                if matches!(&self.interaction.mode, InteractionMode::Erasing) {
+                    self.document.finish_erase();
+                }
+
                 // ':' opens the one-line command prompt when no canvas gesture
-                // is in progress. The colon itself is rendered as the prompt.
+                // is in progress. the colon itself is rendered as the prompt.
                 if pressed && matches!(&logical_key, Key::Character(text) if text == ":") {
                     self.open_command_bar();
                     return;
                 }
 
-                // F is edge-triggered so keyboard auto-repeat cannot rapidly
-                // toggle between views. Its release is handled in either mode.
+                // f is edge-triggered so keyboard auto-repeat cannot rapidly
+                // toggle between views. its release is handled in either mode.
                 if matches!(&logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f")) {
                     if pressed {
                         if !self.overview_toggle_down {
@@ -293,24 +295,15 @@ impl ApplicationHandler for MathCanvasApp {
                         }
                     }
                     Key::Character(ref c) if pressed && c.eq_ignore_ascii_case("z") => {
-                        if let Some(removed_stroke) = self.document.pop_last_stroke() {
-                            self.mark_document_dirty();
-                            self.tile_renderer.invalidate_bounds(removed_stroke.bounds);
-                            for damage in self
-                                .presenter
-                                .stroke_damage_rects(&removed_stroke, &self.camera)
-                            {
-                                self.add_pending_tile_damage(damage);
-                            }
-
-                            if let Some(win) = &self.window {
-                                win.request_redraw();
-                            }
-                        }
+                        self.document.finish_erase();
+                        // Preserve the existing plain-Z undo shortcut. Shift+Z redoes.
+                        let redo = self.interaction.inputs.shift;
+                        self.apply_history(redo);
                     }
                     Key::Character(ref c) if c.eq_ignore_ascii_case("e") => {
                         self.interaction.inputs.erase = pressed;
                         if !pressed && matches!(&self.interaction.mode, InteractionMode::Erasing) {
+                            self.document.finish_erase();
                             self.interaction.mode = InteractionMode::Idle;
                         }
                     }
@@ -365,6 +358,7 @@ impl ApplicationHandler for MathCanvasApp {
                             && can_start_interaction
                         {
                             self.ensure_frame_current();
+                            self.document.begin_erase();
                             self.interaction.mode = InteractionMode::Erasing;
                             if self.erase_strokes_between(position, position) {
                                 self.schedule_redraw();
@@ -393,6 +387,7 @@ impl ApplicationHandler for MathCanvasApp {
                         if is_primary_press
                             && matches!(&self.interaction.mode, InteractionMode::Erasing) =>
                     {
+                        self.document.finish_erase();
                         self.interaction.mode = InteractionMode::Idle;
                     }
                     ElementState::Released
@@ -557,6 +552,9 @@ impl ApplicationHandler for MathCanvasApp {
                 self.overview_pointer_suppressed = false;
                 if !matches!(&self.interaction.mode, InteractionMode::Idle) {
                     self.settle_pan_interaction();
+                    if matches!(&self.interaction.mode, InteractionMode::Erasing) {
+                        self.document.finish_erase();
+                    }
                     self.interaction.mode = InteractionMode::Idle;
                     self.tile_renderer.mark_frame_dirty();
                     self.redraw_wanted = false;
