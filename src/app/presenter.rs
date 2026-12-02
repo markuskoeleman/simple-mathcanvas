@@ -201,6 +201,126 @@ impl Presenter {
         damages
     }
 
+    // Compute narrow damage rectangles along a sampled polyline. This is used
+    // only when switching away from a freehand preview, so we can restore the
+    // pixels it previously painted without rebuilding the complete frame.
+    pub fn preview_polyline_damage_rects(
+        &self,
+        points: &[[f32; 2]],
+        camera: &Camera,
+        width: f32,
+    ) -> Vec<PixelRect> {
+        let Some((frame_width, frame_height)) = self.frame_dimensions() else {
+            return Vec::new();
+        };
+
+        let padding = width * camera.zoom * 0.5 + 2.0;
+        let mut damages = Vec::with_capacity(points.len().saturating_sub(1));
+        for pair in points.windows(2) {
+            let start = pair[0];
+            let end = pair[1];
+            if let Some(rect) = PixelRect::from_bounds(
+                start[0].min(end[0]) * camera.zoom + camera.pan[0] as f32,
+                start[1].min(end[1]) * camera.zoom + camera.pan[1] as f32,
+                start[0].max(end[0]) * camera.zoom + camera.pan[0] as f32,
+                start[1].max(end[1]) * camera.zoom + camera.pan[1] as f32,
+                padding,
+                frame_width,
+                frame_height,
+            ) {
+                add_damage_rect(&mut damages, rect);
+            }
+        }
+        damages
+    }
+
+    // Draw the Shift-constrained preview as one straight tiny-skia path. Damage
+    // is split into short screen-space strips so a long diagonal line does not
+    // force the presenter to copy its entire bounding box on every pointer move.
+    // The caller supplies a reusable Vec to avoid allocating on each redraw.
+    pub fn draw_straight_line_preview(
+        &mut self,
+        start: [f32; 2],
+        end: [f32; 2],
+        camera: &Camera,
+        color: [u8; 4],
+        width: f32,
+        damages: &mut Vec<PixelRect>,
+    ) {
+        damages.clear();
+        let Some((frame_width, frame_height)) = self.frame_dimensions() else {
+            return;
+        };
+
+        let padding = width * camera.zoom * 0.5 + 2.0;
+        let line_end = if start == end {
+            [end[0] + 0.01, end[1] + 0.01]
+        } else {
+            end
+        };
+        let screen_start = [
+            start[0] * camera.zoom + camera.pan[0] as f32,
+            start[1] * camera.zoom + camera.pan[1] as f32,
+        ];
+        let screen_end = [
+            line_end[0] * camera.zoom + camera.pan[0] as f32,
+            line_end[1] * camera.zoom + camera.pan[1] as f32,
+        ];
+
+        // Bound each damage region to roughly 64 screen pixels along the line.
+        const DAMAGE_STRIP_LENGTH_PX: f32 = 64.0;
+        let dx = screen_end[0] - screen_start[0];
+        let dy = screen_end[1] - screen_start[1];
+        let screen_length = dx.hypot(dy);
+        let strip_count = (screen_length / DAMAGE_STRIP_LENGTH_PX)
+            .ceil()
+            .max(1.0) as usize;
+
+        for index in 0..strip_count {
+            let t0 = index as f32 / strip_count as f32;
+            let t1 = (index + 1) as f32 / strip_count as f32;
+            let x0 = screen_start[0] + dx * t0;
+            let y0 = screen_start[1] + dy * t0;
+            let x1 = screen_start[0] + dx * t1;
+            let y1 = screen_start[1] + dy * t1;
+
+            if let Some(rect) = PixelRect::from_bounds(
+                x0.min(x1),
+                y0.min(y1),
+                x0.max(x1),
+                y0.max(y1),
+                padding,
+                frame_width,
+                frame_height,
+            ) {
+                damages.push(rect);
+            }
+        }
+
+        let mut path_builder = PathBuilder::new();
+        path_builder.move_to(start[0], start[1]);
+        path_builder.line_to(line_end[0], line_end[1]);
+        let Some(path) = path_builder.finish() else {
+            damages.clear();
+            return;
+        };
+
+        let Some(frame) = self.frame_pixmap.as_mut() else {
+            damages.clear();
+            return;
+        };
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
+        paint.anti_alias = true;
+        let stroke = SkiaStroke {
+            width,
+            line_cap: tiny_skia::LineCap::Round,
+            line_join: tiny_skia::LineJoin::Round,
+            ..Default::default()
+        };
+        frame.stroke_path(&path, &paint, &stroke, camera.transform(), None);
+    }
+
     pub fn draw_preview_segments(
         &mut self,
         points: &[[f32; 2]],

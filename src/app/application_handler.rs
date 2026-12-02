@@ -122,10 +122,6 @@ impl ApplicationHandler for MathCanvasApp {
                     // The viewport changed, so commit the last displayed pan
                     // offset before canceling any gesture-local state.
                     self.settle_pan_interaction();
-
-                    if matches!(&self.interaction.mode, InteractionMode::Erasing) {
-                        self.document.finish_erase();
-                    }
                     self.interaction.mode = InteractionMode::Idle;
                     self.redraw_wanted = false;
 
@@ -151,8 +147,15 @@ impl ApplicationHandler for MathCanvasApp {
                 self.update_frame_interval();
             }
             WindowEvent::ModifiersChanged(modifiers) => {
-                self.interaction.inputs.shift = modifiers.state().shift_key();
+                let shift = modifiers.state().shift_key();
+                let shift_changed = self.interaction.inputs.shift != shift;
+                self.interaction.inputs.shift = shift;
                 self.interaction.inputs.control = modifiers.state().control_key();
+                if shift_changed
+                    && matches!(&self.interaction.mode, InteractionMode::Drawing { .. })
+                {
+                    self.schedule_redraw();
+                }
             }
             WindowEvent::Ime(ime) => {
                 if self.command_bar.active {
@@ -209,19 +212,15 @@ impl ApplicationHandler for MathCanvasApp {
                     return;
                 }
 
-                if matches!(&self.interaction.mode, InteractionMode::Erasing) {
-                    self.document.finish_erase();
-                }
-
                 // ':' opens the one-line command prompt when no canvas gesture
-                // is in progress. the colon itself is rendered as the prompt.
+                // is in progress. The colon itself is rendered as the prompt.
                 if pressed && matches!(&logical_key, Key::Character(text) if text == ":") {
                     self.open_command_bar();
                     return;
                 }
 
-                // f is edge-triggered so keyboard auto-repeat cannot rapidly
-                // toggle between views. its release is handled in either mode.
+                // F is edge-triggered so keyboard auto-repeat cannot rapidly
+                // toggle between views. Its release is handled in either mode.
                 if matches!(&logical_key, Key::Character(c) if c.eq_ignore_ascii_case("f")) {
                     if pressed {
                         if !self.overview_toggle_down {
@@ -295,7 +294,6 @@ impl ApplicationHandler for MathCanvasApp {
                         }
                     }
                     Key::Character(ref c) if pressed && c.eq_ignore_ascii_case("z") => {
-                        self.document.finish_erase();
                         // Preserve the existing plain-Z undo shortcut. Shift+Z redoes.
                         let redo = self.interaction.inputs.shift;
                         self.apply_history(redo);
@@ -374,6 +372,13 @@ impl ApplicationHandler for MathCanvasApp {
                                 rendered: 1,
                                 color: self.interaction.stroke_color,
                             };
+                            self.straight_line_preview_damage.clear();
+                            self.drawing_preview_is_straight = self.interaction.inputs.shift;
+                            if self.interaction.inputs.shift {
+                                // Show the initial straight-line point immediately,
+                                // even before the pointer has moved.
+                                self.schedule_redraw();
+                            }
                         } else if (is_middle_press || is_primary_press) && can_start_interaction {
                             self.ensure_frame_current();
                             self.interaction.mode = InteractionMode::Panning {
@@ -431,9 +436,15 @@ impl ApplicationHandler for MathCanvasApp {
                         let mut commit_succeeded = false;
                         if let Some(stroke) = stroke {
                             if let Some(path) = stroke.build_render_path() {
+                                // A Shift-constrained stroke never paints the sampled
+                                // freehand preview. Its temporary line damage is tracked
+                                // separately in `straight_line_preview_damage`, so avoid
+                                // calculating damage for every sampled point here.
+                                let preview_points: &[[f32; 2]] =
+                                    if self.interaction.inputs.shift { &[] } else { &points };
                                 commit_damage = self.presenter.stroke_commit_damage_rects(
                                     &stroke,
-                                    &points,
+                                    preview_points,
                                     &self.camera,
                                     self.interaction.stroke_width,
                                 );
@@ -443,6 +454,11 @@ impl ApplicationHandler for MathCanvasApp {
                                 commit_succeeded = true;
                             }
                         }
+
+                        // Include any temporary straight-line preview pixels so
+                        // the final tile contents replace the preview completely.
+                        commit_damage.append(&mut self.straight_line_preview_damage);
+                        self.drawing_preview_is_straight = false;
 
                         // Recompose the preview area from the final tile cache.
                         if commit_succeeded {
@@ -500,6 +516,7 @@ impl ApplicationHandler for MathCanvasApp {
                 let zoom = self.camera.zoom;
                 let mut needs_redraw = false;
                 let mut should_erase = false;
+                let shift_held = self.interaction.inputs.shift;
 
                 match &mut self.interaction.mode {
                     InteractionMode::Drawing { points, .. } => {
@@ -513,6 +530,10 @@ impl ApplicationHandler for MathCanvasApp {
                             points.push(world_point);
                             needs_redraw = true;
                         }
+                        // The straight preview follows the actual pointer, not
+                        // the sampled freehand points, so redraw even below the
+                        // normal stroke-sampling distance.
+                        needs_redraw |= shift_held;
                     }
                     InteractionMode::Panning {
                         pointer_origin,
@@ -552,9 +573,6 @@ impl ApplicationHandler for MathCanvasApp {
                 self.overview_pointer_suppressed = false;
                 if !matches!(&self.interaction.mode, InteractionMode::Idle) {
                     self.settle_pan_interaction();
-                    if matches!(&self.interaction.mode, InteractionMode::Erasing) {
-                        self.document.finish_erase();
-                    }
                     self.interaction.mode = InteractionMode::Idle;
                     self.tile_renderer.mark_frame_dirty();
                     self.redraw_wanted = false;

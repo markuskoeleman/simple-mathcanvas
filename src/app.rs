@@ -65,6 +65,9 @@ pub struct MathCanvasApp {
     // its matching release, so it cannot turn into a drawing/erasing gesture.
     overview_pointer_suppressed: bool,
     interaction: Interaction,
+    // Temporary Shift-line preview damage, reused between pointer updates.
+    straight_line_preview_damage: Vec<PixelRect>,
+    drawing_preview_is_straight: bool,
     tile_renderer: TileRenderer,
     presenter: Presenter,
     redraw_wanted: bool,
@@ -94,6 +97,8 @@ impl Default for MathCanvasApp {
             overview_toggle_down: false,
             overview_pointer_suppressed: false,
             interaction: Interaction::default(),
+            straight_line_preview_damage: Vec::new(),
+            drawing_preview_is_straight: false,
             tile_renderer: TileRenderer::default(),
             presenter: Presenter::default(),
             redraw_wanted: false,
@@ -759,6 +764,45 @@ impl MathCanvasApp {
         }
     }
 
+    // Restore only the pixels occupied by a temporary preview, using the
+    // authoritative tile cache as the source. These regions are then presented.
+    fn restore_preview_regions(&mut self, damages: &[PixelRect]) {
+        for &damage in damages {
+            self.composite_tiles_into_frame(damage);
+        }
+    }
+
+    fn clear_straight_line_preview(&mut self) {
+        let count = self.straight_line_preview_damage.len();
+        for index in 0..count {
+            let damage = self.straight_line_preview_damage[index];
+            self.composite_tiles_into_frame(damage);
+        }
+        self.straight_line_preview_damage.clear();
+    }
+
+    fn draw_current_straight_line_preview(&mut self) {
+        let Some((start, color)) = (match &self.interaction.mode {
+            InteractionMode::Drawing { points, color, .. } => {
+                points.first().copied().map(|start| (start, *color))
+            }
+            _ => None,
+        }) else {
+            return;
+        };
+
+        let end = self.screen_to_world(self.camera.cursor_screen);
+        let width = self.interaction.stroke_width;
+        let (presenter, damages) = (
+            &mut self.presenter,
+            &mut self.straight_line_preview_damage,
+        );
+        presenter.draw_straight_line_preview(start, end, &self.camera, color, width, damages);
+        for damage in damages.iter().copied() {
+            presenter.add_damage(damage);
+        }
+    }
+
     fn draw_pending_preview_segments(&mut self) -> Vec<PixelRect> {
         let width = self.interaction.stroke_width;
         let camera = &self.camera;
@@ -1155,6 +1199,8 @@ impl MathCanvasApp {
             if self.tile_renderer.frame_is_dirty() {
                 self.rebuild_frame_from_tiles();
                 self.tile_renderer.mark_frame_clean();
+                // A full rebuild replaces every temporary preview pixel too.
+                self.straight_line_preview_damage.clear();
                 if let InteractionMode::Drawing { rendered, .. } = &mut self.interaction.mode {
                     *rendered = 1;
                 }
@@ -1164,9 +1210,48 @@ impl MathCanvasApp {
         }
 
         if matches!(&self.interaction.mode, InteractionMode::Drawing { .. }) {
-            for damage in self.draw_pending_preview_segments() {
-                self.presenter.add_damage(damage);
+            let straight_now = self.interaction.inputs.shift;
+            if straight_now != self.drawing_preview_is_straight {
+                if straight_now {
+                    // Shift was pressed during a freehand gesture. Remove the
+                    // already-painted sampled preview before showing the line.
+                    let freehand_damage = match &self.interaction.mode {
+                        InteractionMode::Drawing { points, .. } => self
+                            .presenter
+                            .preview_polyline_damage_rects(
+                                points,
+                                &self.camera,
+                                self.interaction.stroke_width,
+                            ),
+                        _ => Vec::new(),
+                    };
+                    self.restore_preview_regions(&freehand_damage);
+                } else {
+                    // Shift was released. Remove the straight preview and replay
+                    // the sampled freehand preview from its first point.
+                    self.clear_straight_line_preview();
+                    if let InteractionMode::Drawing { rendered, .. } =
+                        &mut self.interaction.mode
+                    {
+                        *rendered = 1;
+                    }
+                }
+                self.drawing_preview_is_straight = straight_now;
             }
+
+            if straight_now {
+                // The straight path changes at both ends on each pointer move,
+                // so restore its previous strips before drawing the new line.
+                self.clear_straight_line_preview();
+                self.draw_current_straight_line_preview();
+            } else {
+                for damage in self.draw_pending_preview_segments() {
+                    self.presenter.add_damage(damage);
+                }
+            }
+        } else {
+            self.straight_line_preview_damage.clear();
+            self.drawing_preview_is_straight = false;
         }
         if self.command_bar.active {
             if let (Some(rect), Some(frame)) =
