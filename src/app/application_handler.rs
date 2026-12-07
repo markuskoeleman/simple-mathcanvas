@@ -59,7 +59,7 @@ impl ApplicationHandler for MathCanvasApp {
                 .unwrap_or(now);
             if now >= due {
                 self.redraw_wanted = false;
-                self.redraw();
+                self.redraw(false);
             }
         }
 
@@ -563,7 +563,7 @@ impl ApplicationHandler for MathCanvasApp {
             // Writing view has a fixed 1.0x zoom. F toggles the temporary,
             // read-only full-document overview instead of arbitrary wheel zoom.
             WindowEvent::MouseWheel { .. } => {}
-            WindowEvent::RedrawRequested => self.redraw(),
+            WindowEvent::RedrawRequested => self.redraw(true),
             WindowEvent::Focused(false) => {
                 // Focus changes can suppress release events. Reset held-key
                 // bookkeeping; overview itself remains visible and read-only.
