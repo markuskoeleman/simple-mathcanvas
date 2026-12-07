@@ -451,18 +451,16 @@ impl Presenter {
         presented
     }
 
-    pub fn render(&mut self, interaction: &InteractionMode, window_redraw: bool) -> bool {
+    pub fn render(&mut self, interaction: &InteractionMode) -> bool {
         if matches!(interaction, InteractionMode::Panning { .. }) {
             return self.render_pan_frame(interaction);
         }
 
-        // An idle redraw can skip acquiring a Softbuffer buffer. Damage
-        // history is cleared on resize and records only successful presents,
-        // so the Wayland fallback requires a buffer at the current size.
+        // No canonical-frame changes means there is nothing new to submit.
+        // Do this before acquiring a softbuffer buffer: an idle redraw should
+        // not acquire/commit a buffer merely to replay historical backbuffer
+        // repair damage.
         if self.pending_damage.is_empty() {
-            if window_redraw && !self.damage_history.is_empty() {
-                self.commit_wayland_surface();
-            }
             return false;
         }
 
@@ -562,24 +560,6 @@ impl Presenter {
             }
         }
         presented
-    }
-
-    fn commit_wayland_surface(&self) {
-        // Winit requests a redraw after acknowledging a configure and stages
-        // any decoration updates before dispatching it. An idle canvas can
-        // complete the configure with the buffer it already presented.
-        #[cfg(all(
-            unix,
-            not(target_vendor = "apple"),
-            not(any(target_os = "android", target_os = "emscripten", target_os = "redox"))
-        ))]
-        if let Some(window) = self
-            .surface
-            .as_ref()
-            .and_then(|surface| surface.window().cast_ref::<winit::platform::wayland::Window>())
-        {
-            window.surface().commit();
-        }
     }
 
     pub fn add_damage(&mut self, rect: PixelRect) {

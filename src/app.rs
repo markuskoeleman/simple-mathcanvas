@@ -1147,8 +1147,8 @@ impl MathCanvasApp {
         }
     }
 
-    fn render(&mut self, window_redraw: bool) -> bool {
-        self.presenter.render(&self.interaction.mode, window_redraw)
+    fn render(&mut self) -> bool {
+        self.presenter.render(&self.interaction.mode)
     }
 
     fn record_successful_present(&mut self, started: Instant) {
@@ -1178,14 +1178,14 @@ impl MathCanvasApp {
         }
     }
 
-    fn redraw(&mut self, window_redraw: bool) {
+    fn redraw(&mut self) {
         let started = Instant::now();
         self.redraw_wanted = false;
 
         // Overview's framebuffer is already rendered directly from vectors.
         // Never invoke writing-mode tile maintenance or preview drawing here.
         if self.view_mode.is_overview() {
-            if self.render(window_redraw) {
+            if self.render() {
                 self.record_successful_present(started);
             }
             return;
@@ -1261,7 +1261,7 @@ impl MathCanvasApp {
                 self.presenter.add_damage(rect);
             }
         }
-        let presented = self.render(window_redraw);
+        let presented = self.render();
         if presented {
             self.record_successful_present(started);
 
