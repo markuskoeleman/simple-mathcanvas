@@ -9,12 +9,11 @@ pub mod persistence;
 pub mod presenter;
 pub mod tile_renderer;
 
-use std::collections::HashSet;
+use crate::app::document::VectorStroke;
 use std::ffi::OsStr;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
-use crate::app::document::VectorStroke;
 
 use tiny_skia::Color;
 use winit::cursor::{Cursor, CursorIcon, CustomCursorSource};
@@ -25,7 +24,6 @@ use winit::window::{ImeCapabilities, ImeEnableRequest, ImeRequest, ImeRequestDat
 
 use crate::app::camera::{Camera, CameraSnapshot, ViewMode};
 use crate::app::command_bar::{CommandBar, command_bar_rect, draw_command_bar};
-use crate::app::damage::add_damage_rect;
 use crate::app::document::Document;
 use crate::app::geometry::{ERASER_FLATNESS_PX, stroke_touched_by_eraser};
 use crate::app::interaction::{Interaction, InteractionMode, STROKE_PALETTE};
@@ -793,27 +791,27 @@ impl MathCanvasApp {
 
         let end = self.screen_to_world(self.camera.cursor_screen);
         let width = self.interaction.stroke_width;
-        let (presenter, damages) = (
-            &mut self.presenter,
-            &mut self.straight_line_preview_damage,
-        );
+        let (presenter, damages) = (&mut self.presenter, &mut self.straight_line_preview_damage);
         presenter.draw_straight_line_preview(start, end, &self.camera, color, width, damages);
         for damage in damages.iter().copied() {
             presenter.add_damage(damage);
         }
     }
 
-    fn draw_pending_preview_segments(&mut self) -> Vec<PixelRect> {
-        let width = self.interaction.stroke_width;
-        let camera = &self.camera;
-        let presenter = &mut self.presenter;
-        match &mut self.interaction.mode {
-            InteractionMode::Drawing {
+    fn draw_pending_preview_segments(&mut self) {
+        if let InteractionMode::Drawing {
+            points,
+            rendered,
+            color,
+        } = &mut self.interaction.mode
+        {
+            self.presenter.draw_preview_segments(
                 points,
                 rendered,
-                color,
-            } => presenter.draw_preview_segments(points, rendered, camera, *color, width),
-            _ => Vec::new(),
+                &self.camera,
+                *color,
+                self.interaction.stroke_width,
+            );
         }
     }
 
@@ -851,7 +849,7 @@ impl MathCanvasApp {
             from[0].max(to[0]) + eraser_radius,
             from[1].max(to[1]) + eraser_radius,
         ];
-        let mut removed_ids: HashSet<usize> = HashSet::new();
+        let mut removed_ids = Vec::new();
         let mut damages = Vec::new();
         {
             // Split the field borrows so the document can drive the query
@@ -859,18 +857,13 @@ impl MathCanvasApp {
             let document = &mut self.document;
             let presenter = &self.presenter;
             let camera = &self.camera;
-            document.for_each_stroke_render_data_intersecting(
-                query_bounds,
-                |stroke_id, stroke, _path| {
-                    if stroke_touched_by_eraser(stroke, from, to, eraser_radius, flatness_tolerance)
-                    {
-                        removed_ids.insert(stroke_id);
-                        for stroke_damage in presenter.stroke_damage_rects(stroke, camera) {
-                            add_damage_rect(&mut damages, stroke_damage);
-                        }
-                    }
-                },
-            );
+            document.for_each_stroke_intersecting(query_bounds, |stroke_id, entry| {
+                let stroke = &entry.stroke;
+                if stroke_touched_by_eraser(stroke, from, to, eraser_radius, flatness_tolerance) {
+                    removed_ids.push(stroke_id);
+                    presenter.add_stroke_damage(stroke, camera, &mut damages);
+                }
+            });
         }
 
         if removed_ids.is_empty() {
@@ -1025,8 +1018,8 @@ impl MathCanvasApp {
 
         // Entries are kept in insertion order, which is the document's z-order.
         // Tombstones are skipped without allocating a temporary stroke list.
-        for entry in document.entries.iter().flatten() {
-            entry.stroke.draw_to_pixmap(&entry.path, frame, transform);
+        for entry in document.live_entries() {
+            entry.stroke.draw_to_pixmap(entry.path(), frame, transform);
         }
         true
     }
@@ -1216,13 +1209,13 @@ impl MathCanvasApp {
                     // Shift was pressed during a freehand gesture. Remove the
                     // already-painted sampled preview before showing the line.
                     let freehand_damage = match &self.interaction.mode {
-                        InteractionMode::Drawing { points, .. } => self
-                            .presenter
-                            .preview_polyline_damage_rects(
+                        InteractionMode::Drawing { points, .. } => {
+                            self.presenter.preview_polyline_damage_rects(
                                 points,
                                 &self.camera,
                                 self.interaction.stroke_width,
-                            ),
+                            )
+                        }
                         _ => Vec::new(),
                     };
                     self.restore_preview_regions(&freehand_damage);
@@ -1230,9 +1223,7 @@ impl MathCanvasApp {
                     // Shift was released. Remove the straight preview and replay
                     // the sampled freehand preview from its first point.
                     self.clear_straight_line_preview();
-                    if let InteractionMode::Drawing { rendered, .. } =
-                        &mut self.interaction.mode
-                    {
+                    if let InteractionMode::Drawing { rendered, .. } = &mut self.interaction.mode {
                         *rendered = 1;
                     }
                 }
@@ -1245,9 +1236,7 @@ impl MathCanvasApp {
                 self.clear_straight_line_preview();
                 self.draw_current_straight_line_preview();
             } else {
-                for damage in self.draw_pending_preview_segments() {
-                    self.presenter.add_damage(damage);
-                }
+                self.draw_pending_preview_segments();
             }
         } else {
             self.straight_line_preview_damage.clear();
@@ -1288,7 +1277,7 @@ impl MathCanvasApp {
 
             let mut on_change = |stroke: &VectorStroke| {
                 changed_bounds.push(stroke.bounds);
-                damage_rects.extend(presenter.stroke_damage_rects(stroke, camera));
+                presenter.add_stroke_damage(stroke, camera, &mut damage_rects);
             };
 
             let changed = if redo {

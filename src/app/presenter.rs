@@ -14,18 +14,12 @@ use crate::app::{InteractionMode, PixelRect};
 // xor colors to invert them
 const RGB_INVERT_MASK: u32 = 0x00FF_FFFF;
 
-// Pack one RGB pixel into softbuffer's 0x00RRGGBB format. Inversion is a
-// branch-free XOR selected once by the caller for the whole row/frame.
-#[inline]
-fn pack_rgb(red: u8, green: u8, blue: u8, xor: u32) -> u32 {
-    ((u32::from(red) << 16) | (u32::from(green) << 8) | u32::from(blue)) ^ xor
-}
-
+// Load whole pixels so LLVM can vectorize the channel swap and alpha mask.
 #[inline]
 fn convert_row(destination: &mut [u32], source_rgba: &[u8], xor: u32) {
-    debug_assert_eq!(destination.len(), source_rgba.len() / 4);
-    for (destination_pixel, rgba) in destination.iter_mut().zip(source_rgba.chunks_exact(4)) {
-        *destination_pixel = pack_rgb(rgba[0], rgba[1], rgba[2], xor);
+    debug_assert_eq!(source_rgba.len(), destination.len() * 4);
+    for (destination, rgba) in destination.iter_mut().zip(source_rgba.chunks_exact(4)) {
+        *destination = (u32::from_be_bytes(rgba.try_into().unwrap()) >> 8) ^ xor;
     }
 }
 
@@ -85,11 +79,15 @@ impl Presenter {
 
     // Presenter owns screen-space damage calculation because these rectangles
     // describe pixels that must be restored and presented, not document bounds.
-    pub fn stroke_damage_rects(&self, stroke: &VectorStroke, camera: &Camera) -> Vec<PixelRect> {
+    pub fn add_stroke_damage(
+        &self,
+        stroke: &VectorStroke,
+        camera: &Camera,
+        damages: &mut Vec<PixelRect>,
+    ) {
         let Some((frame_width, frame_height)) = self.frame_dimensions() else {
-            return Vec::new();
+            return;
         };
-        let mut damages = Vec::new();
         let padding = stroke.width * camera.zoom * 0.5 + 2.0;
 
         let segment_rects = stroke
@@ -129,8 +127,7 @@ impl Presenter {
                 ))
             });
 
-        coalesce_ordered(segment_rects.flatten(), &mut damages);
-        damages
+        coalesce_ordered(segment_rects.flatten(), damages);
     }
 
     pub fn stroke_commit_damage_rects(
@@ -215,11 +212,11 @@ impl Presenter {
         };
 
         let padding = width * camera.zoom * 0.5 + 2.0;
-        let mut damages = Vec::with_capacity(points.len().saturating_sub(1));
-        for pair in points.windows(2) {
+        let mut damages = Vec::new();
+        let rects = points.windows(2).filter_map(|pair| {
             let start = pair[0];
             let end = pair[1];
-            if let Some(rect) = PixelRect::from_bounds(
+            PixelRect::from_bounds(
                 start[0].min(end[0]) * camera.zoom + camera.pan[0] as f32,
                 start[1].min(end[1]) * camera.zoom + camera.pan[1] as f32,
                 start[0].max(end[0]) * camera.zoom + camera.pan[0] as f32,
@@ -227,10 +224,9 @@ impl Presenter {
                 padding,
                 frame_width,
                 frame_height,
-            ) {
-                add_damage_rect(&mut damages, rect);
-            }
-        }
+            )
+        });
+        coalesce_ordered(rects, &mut damages);
         damages
     }
 
@@ -272,9 +268,7 @@ impl Presenter {
         let dx = screen_end[0] - screen_start[0];
         let dy = screen_end[1] - screen_start[1];
         let screen_length = dx.hypot(dy);
-        let strip_count = (screen_length / DAMAGE_STRIP_LENGTH_PX)
-            .ceil()
-            .max(1.0) as usize;
+        let strip_count = (screen_length / DAMAGE_STRIP_LENGTH_PX).ceil().max(1.0) as usize;
 
         for index in 0..strip_count {
             let t0 = index as f32 / strip_count as f32;
@@ -328,46 +322,52 @@ impl Presenter {
         camera: &Camera,
         color: [u8; 4],
         width: f32,
-    ) -> Vec<PixelRect> {
+    ) {
         let Some((frame_width, frame_height)) = self.frame_dimensions() else {
-            return Vec::new();
+            return;
         };
         let total = points.len();
         if *rendered == 0 || total <= *rendered {
-            return Vec::new();
+            return;
         }
 
         let first_new = *rendered;
         let padding = width * camera.zoom * 0.5 + 2.0;
-        let mut damages = Vec::with_capacity(total - first_new);
-        let mut previous = points[first_new - 1];
-        for &point in &points[first_new..] {
-            if let Some(rect) = PixelRect::from_bounds(
-                previous[0].min(point[0]) * camera.zoom + camera.pan[0] as f32,
-                previous[1].min(point[1]) * camera.zoom + camera.pan[1] as f32,
-                previous[0].max(point[0]) * camera.zoom + camera.pan[0] as f32,
-                previous[1].max(point[1]) * camera.zoom + camera.pan[1] as f32,
-                padding,
-                frame_width,
-                frame_height,
-            ) {
-                add_damage_rect(&mut damages, rect);
-            }
-            previous = point;
+        let mut damage_rects = points[first_new - 1..]
+            .windows(2)
+            .filter_map(|pair| {
+                let previous = pair[0];
+                let point = pair[1];
+                PixelRect::from_bounds(
+                    previous[0].min(point[0]) * camera.zoom + camera.pan[0] as f32,
+                    previous[1].min(point[1]) * camera.zoom + camera.pan[1] as f32,
+                    previous[0].max(point[0]) * camera.zoom + camera.pan[0] as f32,
+                    previous[1].max(point[1]) * camera.zoom + camera.pan[1] as f32,
+                    padding,
+                    frame_width,
+                    frame_height,
+                )
+            })
+            .peekable();
+
+        if damage_rects.peek().is_none() {
+            *rendered = total;
+            return;
         }
 
-        let mut path_builder = PathBuilder::new();
+        let mut path_builder =
+            PathBuilder::with_capacity(total - first_new + 1, total - first_new + 1);
         let first = points[first_new - 1];
         path_builder.move_to(first[0], first[1]);
         for point in &points[first_new..] {
             path_builder.line_to(point[0], point[1]);
         }
         let Some(path) = path_builder.finish() else {
-            return Vec::new();
+            return;
         };
 
         let Some(frame) = self.frame_pixmap.as_mut() else {
-            return Vec::new();
+            return;
         };
         let mut paint = Paint::default();
         paint.set_color_rgba8(color[0], color[1], color[2], color[3]);
@@ -380,7 +380,7 @@ impl Presenter {
         };
         frame.stroke_path(&path, &paint, &stroke, camera.transform(), None);
         *rendered = total;
-        damages
+        coalesce_ordered(damage_rects, &mut self.pending_damage);
     }
 
     fn render_pan_frame(&mut self, interaction: &InteractionMode) -> bool {

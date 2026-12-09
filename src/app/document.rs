@@ -1,8 +1,9 @@
-use std::collections::{HashMap, HashSet};
+use std::cell::OnceCell;
+use std::collections::HashMap;
 
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
-use tiny_skia::{Paint, Path, PathBuilder, Pixmap, Stroke as SkiaStroke, Transform};
+use tiny_skia::{Paint, Path, PathBuilder, Pixmap, Rect, Stroke as SkiaStroke, Transform};
 
 use crate::app::geometry::rdp_simplify;
 
@@ -10,7 +11,8 @@ const DOCUMENT_FILE_MAGIC: [u8; 8] = *b"MCANVAS\0";
 const DOCUMENT_FORMAT_VERSION: u16 = 2;
 const LEGACY_DOCUMENT_FORMAT_VERSION: u16 = 1;
 
-const SPATIAL_CELL_WORLD_SIZE: f32 = 512.0;
+// Use finer cells for local eraser queries while keeping the raster grid fixed.
+const SPATIAL_CELL_WORLD_SIZE: f32 = 256.0;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct TileCoord {
@@ -18,33 +20,119 @@ pub struct TileCoord {
     pub y: i32,
 }
 
-pub fn tile_coords_for_bounds(bounds: [f32; 4], world_size: f32) -> Vec<TileCoord> {
-    let min_x = (bounds[0] / world_size).floor() as i32;
-    let min_y = (bounds[1] / world_size).floor() as i32;
-    let max_x = (bounds[2] / world_size).floor() as i32;
-    let max_y = (bounds[3] / world_size).floor() as i32;
+#[derive(Clone, Copy)]
+pub struct TileRange {
+    pub min: TileCoord,
+    pub max: TileCoord,
+}
 
-    let mut coords = Vec::new();
-    for y in min_y..=max_y {
-        for x in min_x..=max_x {
-            coords.push(TileCoord { x, y });
+impl TileRange {
+    pub fn from_bounds(bounds: [f32; 4], world_size: f32) -> Self {
+        Self {
+            min: TileCoord {
+                x: (bounds[0] / world_size).floor() as i32,
+                y: (bounds[1] / world_size).floor() as i32,
+            },
+            max: TileCoord {
+                x: (bounds[2] / world_size).floor() as i32,
+                y: (bounds[3] / world_size).floor() as i32,
+            },
         }
     }
-    coords
+
+    pub fn len(self) -> u64 {
+        let columns = (i64::from(self.max.x) - i64::from(self.min.x) + 1).max(0) as u64;
+        let rows = (i64::from(self.max.y) - i64::from(self.min.y) + 1).max(0) as u64;
+        columns.saturating_mul(rows)
+    }
+
+    pub fn contains(self, coord: TileCoord) -> bool {
+        coord.x >= self.min.x
+            && coord.x <= self.max.x
+            && coord.y >= self.min.y
+            && coord.y <= self.max.y
+    }
+
+    pub fn coords(self) -> impl Iterator<Item = TileCoord> {
+        (self.min.y..=self.max.y)
+            .flat_map(move |y| (self.min.x..=self.max.x).map(move |x| TileCoord { x, y }))
+    }
 }
+
+fn bounds_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
+    a[0] <= b[2] && a[2] >= b[0] && a[1] <= b[3] && a[3] >= b[1]
+}
+
+// Keep unusually wide strokes in a separate list to bound their index cost.
+const MAX_INDEX_CELLS: u64 = 64;
 
 #[derive(Default)]
 struct SpatialIndex {
-    built: bool,
     stroke_ids_by_cell: HashMap<TileCoord, Vec<usize>>,
-    cells_by_stroke: HashMap<usize, Vec<TileCoord>>,
+    wide_strokes: Vec<usize>,
 }
 
-// Geometry and its prebuilt tiny-skia path share one stable document slot.
+fn insert_sorted(ids: &mut Vec<usize>, id: usize) {
+    if ids.last().is_none_or(|&last| last < id) {
+        ids.push(id);
+    } else if let Err(index) = ids.binary_search(&id) {
+        ids.insert(index, id);
+    }
+}
+
+fn remove_sorted(ids: &mut Vec<usize>, id: usize) {
+    if let Ok(index) = ids.binary_search(&id) {
+        ids.remove(index);
+    }
+}
+
+impl SpatialIndex {
+    fn insert(&mut self, id: usize, bounds: [f32; 4]) {
+        let cells = TileRange::from_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
+        if cells.len() > MAX_INDEX_CELLS {
+            insert_sorted(&mut self.wide_strokes, id);
+            return;
+        }
+        for cell in cells.coords() {
+            insert_sorted(self.stroke_ids_by_cell.entry(cell).or_default(), id);
+        }
+    }
+
+    fn remove(&mut self, id: usize, bounds: [f32; 4]) {
+        let cells = TileRange::from_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
+        if cells.len() > MAX_INDEX_CELLS {
+            remove_sorted(&mut self.wide_strokes, id);
+            return;
+        }
+        for cell in cells.coords() {
+            if let std::collections::hash_map::Entry::Occupied(mut entry) =
+                self.stroke_ids_by_cell.entry(cell)
+            {
+                remove_sorted(entry.get_mut(), id);
+                if entry.get().is_empty() {
+                    entry.remove();
+                }
+            }
+        }
+    }
+}
+
+// Geometry and its cached tiny-skia path share one stable document slot.
 // Empty slots are tombstones: IDs are their indices and are never reused.
 pub struct StrokeEntry {
     pub stroke: VectorStroke,
-    pub path: Path,
+    path: OnceCell<Path>,
+}
+
+impl StrokeEntry {
+    pub fn path(&self) -> &Path {
+        // Loaded strokes build a render path only when they are first drawn.
+        self.path.get_or_init(|| {
+            self.stroke
+                .build_render_path()
+                .expect("stroke path geometry was validated at load")
+        })
+    }
 }
 
 // Erased strokes are stored together because one eraser gesture can remove
@@ -68,33 +156,20 @@ enum Edit {
     },
 }
 
+#[derive(Default)]
 pub struct Document {
     // Insertion order is draw order. Tombstones preserve stable IDs and z-order.
     // Slots are not reused or compacted in-memory. Serialization omits tombstones;
     // a future loader can assign compact IDs while rebuilding runtime structures.
-    pub entries: Vec<Option<StrokeEntry>>,
+    entries: Vec<Option<StrokeEntry>>,
+    live_count: usize,
     spatial_index: SpatialIndex,
-    query_cells: Vec<TileCoord>,
     query_stroke_ids: Vec<usize>,
     undo_stack: Vec<Edit>,
     redo_stack: Vec<Edit>,
     // Eraser movement removes strokes incrementally, but the complete gesture
     // is committed as one history edit when the gesture ends.
     active_erase: Option<Vec<StrokeChange>>,
-}
-
-impl Default for Document {
-    fn default() -> Self {
-        Self {
-            entries: Vec::new(),
-            spatial_index: SpatialIndex::default(),
-            query_cells: Vec::new(),
-            query_stroke_ids: Vec::new(),
-            undo_stack: Vec::new(),
-            redo_stack: Vec::new(),
-            active_erase: None,
-        }
-    }
 }
 
 impl Document {
@@ -117,33 +192,14 @@ impl Document {
         bounds
     }
 
-    pub fn ensure_spatial_index_current(&mut self) {
-        if self.spatial_index.built {
-            return;
-        }
-        self.spatial_index.stroke_ids_by_cell.clear();
-        self.spatial_index.cells_by_stroke.clear();
-        for (stroke_id, entry) in self.entries.iter().enumerate() {
-            let Some(entry) = entry.as_ref() else {
-                continue;
-            };
-            let cells = tile_coords_for_bounds(entry.stroke.bounds, SPATIAL_CELL_WORLD_SIZE);
-            for cell in &cells {
-                self.spatial_index
-                    .stroke_ids_by_cell
-                    .entry(*cell)
-                    .or_default()
-                    .push(stroke_id);
-            }
-            self.spatial_index.cells_by_stroke.insert(stroke_id, cells);
-        }
-        self.spatial_index.built = true;
+    pub fn live_entries(&self) -> impl Iterator<Item = &StrokeEntry> {
+        self.entries.iter().flatten()
     }
 
     // Append a user-created stroke and record it as one undoable edit.
     pub fn append_stroke(&mut self, stroke: VectorStroke, path: Path) -> (usize, [f32; 4]) {
         self.finish_erase();
-        let (stroke_id, bounds) = self.append_stroke_untracked(stroke, path);
+        let (stroke_id, bounds) = self.append_stroke_untracked(stroke, OnceCell::from(path));
         self.commit_edit(Edit::StrokeAdded {
             id: stroke_id,
             held: None,
@@ -155,12 +211,13 @@ impl Document {
     fn append_stroke_untracked(
         &mut self,
         stroke: VectorStroke,
-        path: Path,
+        path: OnceCell<Path>,
     ) -> (usize, [f32; 4]) {
         let bounds = stroke.bounds;
         let stroke_id = self.entries.len();
         self.entries.push(Some(StrokeEntry { stroke, path }));
-        self.add_stroke_to_spatial_index(stroke_id, bounds);
+        self.spatial_index.insert(stroke_id, bounds);
+        self.live_count += 1;
         (stroke_id, bounds)
     }
 
@@ -173,70 +230,68 @@ impl Document {
         self.redo_stack.clear();
     }
 
-    pub fn add_stroke_to_spatial_index(&mut self, stroke_id: usize, bounds: [f32; 4]) {
-        self.ensure_spatial_index_current();
-        if self.spatial_index.cells_by_stroke.contains_key(&stroke_id) {
-            return;
-        }
-        let cells = tile_coords_for_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
-        for cell in &cells {
-            self.spatial_index
-                .stroke_ids_by_cell
-                .entry(*cell)
-                .or_default()
-                .push(stroke_id);
-        }
-        self.spatial_index.cells_by_stroke.insert(stroke_id, cells);
-    }
-
-    pub fn remove_stroke_from_spatial_index(&mut self, stroke_id: usize) {
-        if let Some(cells) = self.spatial_index.cells_by_stroke.remove(&stroke_id) {
-            for cell in cells {
-                let remove_entry =
-                    if let Some(ids) = self.spatial_index.stroke_ids_by_cell.get_mut(&cell) {
-                        ids.retain(|id| *id != stroke_id);
-                        ids.is_empty()
-                    } else {
-                        false
-                    };
-                if remove_entry {
-                    self.spatial_index.stroke_ids_by_cell.remove(&cell);
-                }
-            }
-        }
-    }
-
     pub fn stroke_render_data(&self, stroke_id: usize) -> Option<(&VectorStroke, &Path)> {
         let entry = self.entries.get(stroke_id)?.as_ref()?;
-        Some((&entry.stroke, &entry.path))
+        Some((&entry.stroke, entry.path()))
     }
 
-    // The spatial index returns IDs in arbitrary cell order; sorting the stable
-    // slot indices restores document/z order without a separate ID->index map.
-    pub fn for_each_stroke_render_data_intersecting<F>(&mut self, bounds: [f32; 4], mut visit: F)
+    pub fn for_each_stroke_intersecting<F>(&mut self, bounds: [f32; 4], mut visit: F)
     where
-        F: FnMut(usize, &VectorStroke, &Path),
+        F: FnMut(usize, &StrokeEntry),
     {
-        self.ensure_spatial_index_current();
-        self.query_cells.clear();
-        self.query_cells
-            .extend(tile_coords_for_bounds(bounds, SPATIAL_CELL_WORLD_SIZE));
-        self.query_stroke_ids.clear();
+        let cells = TileRange::from_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
+        let entries = &self.entries;
+        let hits = |id: usize| {
+            entries[id]
+                .as_ref()
+                .filter(|entry| bounds_overlap(entry.stroke.bounds, bounds))
+        };
 
-        for cell in self.query_cells.iter().copied() {
+        // Small eraser moves typically stay in one cell. IDs within each
+        // bucket already follow drawing order, including after undo and redo.
+        if cells.len() == 1 && self.spatial_index.wide_strokes.is_empty() {
+            if let Some(ids) = self.spatial_index.stroke_ids_by_cell.get(&cells.min) {
+                for &id in ids {
+                    if let Some(entry) = hits(id) {
+                        visit(id, entry);
+                    }
+                }
+            }
+            return;
+        }
+
+        // A wide query can cover more empty space than the entire index.
+        if cells.len() > MAX_INDEX_CELLS
+            && cells.len() > self.spatial_index.stroke_ids_by_cell.len() as u64
+        {
+            for id in 0..entries.len() {
+                if let Some(entry) = hits(id) {
+                    visit(id, entry);
+                }
+            }
+            return;
+        }
+
+        let ids = &mut self.query_stroke_ids;
+        ids.clear();
+        ids.extend(
+            self.spatial_index
+                .wide_strokes
+                .iter()
+                .copied()
+                .filter(|&id| hits(id).is_some()),
+        );
+        for cell in cells.coords() {
             if let Some(cell_ids) = self.spatial_index.stroke_ids_by_cell.get(&cell) {
-                self.query_stroke_ids.extend(cell_ids.iter().copied());
+                ids.extend(cell_ids.iter().copied().filter(|&id| hits(id).is_some()));
             }
         }
-        self.query_stroke_ids.sort_unstable();
-        self.query_stroke_ids.dedup();
+        ids.sort_unstable();
+        ids.dedup();
 
-        for index_in_query in 0..self.query_stroke_ids.len() {
-            let stroke_id = self.query_stroke_ids[index_in_query];
-            let Some(entry) = self.entries.get(stroke_id).and_then(Option::as_ref) else {
-                continue;
-            };
-            visit(stroke_id, &entry.stroke, &entry.path);
+        for &id in ids.iter() {
+            let entry = entries[id].as_ref().expect("indexed stroke must be live");
+            visit(id, entry);
         }
     }
 
@@ -249,7 +304,7 @@ impl Document {
 
     // Remove the hit strokes while retaining their complete entries in history.
     // The returned bounds let the renderer invalidate only affected tiles.
-    pub fn erase_strokes(&mut self, removed_ids: &HashSet<usize>) -> Vec<[f32; 4]> {
+    pub fn erase_strokes(&mut self, removed_ids: &[usize]) -> Vec<[f32; 4]> {
         if removed_ids.is_empty() {
             return Vec::new();
         }
@@ -265,7 +320,8 @@ impl Document {
             let Some(entry) = self.entries.get_mut(stroke_id).and_then(Option::take) else {
                 continue;
             };
-            self.remove_stroke_from_spatial_index(stroke_id);
+            self.spatial_index.remove(stroke_id, entry.stroke.bounds);
+            self.live_count -= 1;
             removed_bounds.push(entry.stroke.bounds);
             let change = StrokeChange {
                 id: stroke_id,
@@ -308,14 +364,19 @@ impl Document {
             .entries
             .get_mut(stroke_id)
             .expect("history stroke ID must remain within the document entries");
-        debug_assert!(slot.is_none(), "history must not restore over a live stroke");
+        debug_assert!(
+            slot.is_none(),
+            "history must not restore over a live stroke"
+        );
         *slot = Some(entry);
-        self.add_stroke_to_spatial_index(stroke_id, bounds);
+        self.spatial_index.insert(stroke_id, bounds);
+        self.live_count += 1;
     }
 
     fn take_stroke_entry(&mut self, stroke_id: usize) -> Option<StrokeEntry> {
         let entry = self.entries.get_mut(stroke_id)?.take()?;
-        self.remove_stroke_from_spatial_index(stroke_id);
+        self.spatial_index.remove(stroke_id, entry.stroke.bounds);
+        self.live_count -= 1;
         Some(entry)
     }
 
@@ -402,7 +463,7 @@ impl Document {
         postcard::to_allocvec(&snapshot)
     }
 
-    // Rebuild all runtime-only structures from persisted vector geometry.
+    // Rebuild the spatial index from persisted vector geometry.
     // Version 1 documents did not contain a viewport centre, so they retain the
     // original default camera position until their next save upgrades the file.
     // Any invalid stroke rejects the complete document rather than silently
@@ -417,24 +478,15 @@ impl Document {
             return Err("file is not a MathCanvas document (invalid magic header)".to_owned());
         }
 
-        let (strokes, view_center, trailing_bytes) = match header.version {
-            LEGACY_DOCUMENT_FORMAT_VERSION => {
-                let (strokes, trailing) = postcard::take_from_bytes::<Vec<VectorStroke>>(body)
-                    .map_err(|error| format!("invalid document data: {error}"))?;
-                (strokes, None, trailing)
-            }
+        let (view_center, stroke_bytes) = match header.version {
+            LEGACY_DOCUMENT_FORMAT_VERSION => (None, body),
             DOCUMENT_FORMAT_VERSION => {
-                let (persisted, trailing) =
-                    postcard::take_from_bytes::<PersistedDocumentBodyV2>(body)
-                        .map_err(|error| format!("invalid document data: {error}"))?;
-                if !persisted
-                    .view_center
-                    .into_iter()
-                    .all(|value| value.is_finite())
-                {
+                let (view_center, remaining) = postcard::take_from_bytes::<[f32; 2]>(body)
+                    .map_err(|error| format!("invalid document data: {error}"))?;
+                if !view_center.into_iter().all(f32::is_finite) {
                     return Err("document contains a non-finite viewport centre".to_owned());
                 }
-                (persisted.strokes, Some(persisted.view_center), trailing)
+                (Some(view_center), remaining)
             }
             version => {
                 return Err(format!(
@@ -444,18 +496,32 @@ impl Document {
             }
         };
 
-        if !trailing_bytes.is_empty() {
-            return Err("document contains unexpected trailing data".to_owned());
+        // Postcard prefixes a sequence with a varint length. Decode directly
+        // into the document to avoid keeping a second stroke array alive.
+        let (stroke_count, mut remaining) = postcard::take_from_bytes::<usize>(stroke_bytes)
+            .map_err(|error| format!("invalid document data: {error}"))?;
+        // Each valid stroke has seven f32s, four color bytes, a sequence
+        // length byte and at least one segment of six f32s.
+        const MIN_STROKE_BYTES: usize = 13 * size_of::<f32>() + 5;
+        if stroke_count > remaining.len() / MIN_STROKE_BYTES {
+            return Err("invalid document data: truncated stroke sequence".to_owned());
         }
 
-        let mut document = Self::default();
-        for (index, stroke) in strokes.into_iter().enumerate() {
+        let mut document = Self {
+            entries: Vec::with_capacity(stroke_count),
+            ..Self::default()
+        };
+        for index in 1..=stroke_count {
+            let (stroke, tail) = postcard::take_from_bytes::<VectorStroke>(remaining)
+                .map_err(|error| format!("invalid stroke {index}: {error}"))?;
+            remaining = tail;
             validate_persisted_stroke(&stroke)
-                .map_err(|error| format!("invalid stroke {}: {error}", index + 1))?;
-            let path = stroke
-                .build_render_path()
-                .ok_or_else(|| format!("could not rebuild render path for stroke {}", index + 1))?;
-            document.append_stroke_untracked(stroke, path);
+                .map_err(|error| format!("invalid stroke {index}: {error}"))?;
+            document.append_stroke_untracked(stroke, OnceCell::new());
+        }
+
+        if !remaining.is_empty() {
+            return Err("document contains unexpected trailing data".to_owned());
         }
 
         Ok((document, view_center))
@@ -471,14 +537,8 @@ impl Serialize for LiveStrokeSequence<'_> {
     where
         S: serde::Serializer,
     {
-        let live_count = self
-            .0
-            .entries
-            .iter()
-            .filter(|entry| entry.is_some())
-            .count();
-        let mut sequence = serializer.serialize_seq(Some(live_count))?;
-        for entry in self.0.entries.iter().flatten() {
+        let mut sequence = serializer.serialize_seq(Some(self.0.live_count))?;
+        for entry in self.0.live_entries() {
             sequence.serialize_element(&entry.stroke)?;
         }
         sequence.end()
@@ -491,12 +551,6 @@ struct PersistedDocument<'a> {
     version: u16,
     view_center: [f32; 2],
     strokes: LiveStrokeSequence<'a>,
-}
-
-#[derive(Deserialize)]
-struct PersistedDocumentBodyV2 {
-    view_center: [f32; 2],
-    strokes: Vec<VectorStroke>,
 }
 
 #[derive(Deserialize)]
@@ -531,20 +585,24 @@ fn validate_persisted_stroke(stroke: &VectorStroke) -> Result<(), &'static str> 
         return Err("contains no curve segments");
     }
 
+    let [mut left, mut top] = stroke.start;
+    let [mut right, mut bottom] = stroke.start;
     for segment in &stroke.segments {
-        if ![
-            segment.ctrl1[0],
-            segment.ctrl1[1],
-            segment.ctrl2[0],
-            segment.ctrl2[1],
-            segment.end[0],
-            segment.end[1],
-        ]
-        .into_iter()
-        .all(|value| value.is_finite())
-        {
-            return Err("contains non-finite curve coordinates");
+        for [x, y] in [segment.ctrl1, segment.ctrl2, segment.end] {
+            if !x.is_finite() || !y.is_finite() {
+                return Err("contains non-finite curve coordinates");
+            }
+            left = left.min(x);
+            top = top.min(y);
+            right = right.max(x);
+            bottom = bottom.max(y);
         }
+    }
+
+    // PathBuilder checks the control-point bounds, including width/height
+    // overflow. Check those bounds now without allocating the render path.
+    if Rect::from_ltrb(left, top, right, bottom).is_none() {
+        return Err("contains invalid render path bounds");
     }
 
     Ok(())
@@ -609,7 +667,7 @@ impl VectorStroke {
         }
         corners.push(pts.len() - 1);
 
-        let mut segments = Vec::new();
+        let mut segments = Vec::with_capacity(pts.len() - 1);
         let mut min_x = f32::MAX;
         let mut min_y = f32::MAX;
         let mut max_x = f32::MIN;
@@ -663,7 +721,8 @@ impl VectorStroke {
     }
 
     pub fn build_render_path(&self) -> Option<Path> {
-        let mut pb = PathBuilder::new();
+        let mut pb =
+            PathBuilder::with_capacity(self.segments.len() + 1, self.segments.len() * 3 + 1);
 
         pb.move_to(self.start[0], self.start[1]);
 
@@ -702,7 +761,6 @@ impl VectorStroke {
 #[cfg(test)]
 mod history_tests {
     use super::{CubicSegment, Document, VectorStroke};
-    use std::collections::HashSet;
 
     fn test_stroke(x: f32) -> VectorStroke {
         VectorStroke {
@@ -747,7 +805,7 @@ mod history_tests {
         let second = append_test_stroke(&mut document, 20.0);
 
         document.begin_erase();
-        let removed = document.erase_strokes(&HashSet::from([first, second]));
+        let removed = document.erase_strokes(&[first, second]);
         assert_eq!(removed.len(), 2);
         assert!(document.finish_erase());
         assert!(document.entries[first].is_none());
@@ -786,7 +844,7 @@ mod history_tests {
         let second = append_test_stroke(&mut document, 20.0);
 
         document.begin_erase();
-        document.erase_strokes(&HashSet::from([first]));
+        document.erase_strokes(&[first]);
         assert!(document.finish_erase());
 
         let third = append_test_stroke(&mut document, 40.0);
@@ -821,10 +879,69 @@ mod history_tests {
         let bytes = document
             .serialize_for_save([0.0, 0.0])
             .expect("test document should serialize");
-        let (mut loaded, _) = Document::deserialize_from_bytes(&bytes)
-            .expect("test document should deserialize");
+        let (mut loaded, _) =
+            Document::deserialize_from_bytes(&bytes).expect("test document should deserialize");
 
-        assert_eq!(loaded.entries.iter().flatten().count(), 1);
+        assert_eq!(loaded.live_count, 1);
+        let entry = loaded.live_entries().next().unwrap();
+        assert!(entry.path.get().is_none());
+        assert_eq!(
+            entry.path().bounds(),
+            entry.stroke.build_render_path().unwrap().bounds()
+        );
+        assert!(entry.path.get().is_some());
         assert!(!loaded.undo(|_| {}));
+    }
+
+    #[test]
+    fn spatial_queries_deduplicate_and_preserve_order_after_restoring_strokes() {
+        let mut document = Document::default();
+        let boundary = super::SPATIAL_CELL_WORLD_SIZE;
+        let first = append_test_stroke(&mut document, boundary - 1.0);
+        let mut wide = test_stroke(boundary);
+        wide.bounds = [-1.0e8, -1.0e8, 1.0e8, 1.0e8];
+        let path = wide.build_render_path().unwrap();
+        let (second, _) = document.append_stroke(wide, path);
+        let third = append_test_stroke(&mut document, boundary);
+        append_test_stroke(&mut document, boundary + 30.0);
+        let query = |document: &mut Document| {
+            let mut ids = Vec::new();
+            document.for_each_stroke_intersecting(
+                [boundary - 2.0, -2.0, boundary + 2.0, 2.0],
+                |id, _| ids.push(id),
+            );
+            ids
+        };
+        assert_eq!(query(&mut document), [first, second, third]);
+        document.erase_strokes(&[first, second]);
+        assert_eq!(query(&mut document), [third]);
+        assert!(document.undo(|_| {}));
+        assert_eq!(query(&mut document), [first, second, third]);
+        assert!(document.redo(|_| {}));
+        assert_eq!(query(&mut document), [third]);
+    }
+
+    #[test]
+    fn legacy_sequence_loads_without_view_center() {
+        let strokes = vec![test_stroke(10.0), test_stroke(20.0)];
+        let bytes = postcard::to_allocvec(&(
+            super::DOCUMENT_FILE_MAGIC,
+            super::LEGACY_DOCUMENT_FORMAT_VERSION,
+            &strokes,
+        ))
+        .unwrap();
+        let (document, center) = Document::deserialize_from_bytes(&bytes).unwrap();
+        assert!(center.is_none());
+        assert_eq!(
+            document
+                .live_entries()
+                .map(|entry| entry.stroke.start)
+                .collect::<Vec<_>>(),
+            strokes
+                .iter()
+                .map(|stroke| stroke.start)
+                .collect::<Vec<_>>()
+        );
+        assert!(Document::deserialize_from_bytes(&bytes[..bytes.len() - 1]).is_err());
     }
 }

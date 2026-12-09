@@ -41,22 +41,28 @@ pub fn rdp_simplify(pts: &[[f32; 2]], epsilon: f32) -> Vec<[f32; 2]> {
         let len_sq = dx * dx + dy * dy;
 
         let mut max_dist = 0.0f32;
+        let mut max_dist_sq = 0.0f32;
         let mut furthest_index = start_index;
 
         for (index, point) in pts.iter().enumerate().take(end_index).skip(start_index + 1) {
-            let dist = if len_sq < 1e-6 {
-                ((point[0] - first[0]).powi(2) + (point[1] - first[1]).powi(2)).sqrt()
+            let dist_sq = if len_sq < 1e-6 {
+                (point[0] - first[0]).powi(2) + (point[1] - first[1]).powi(2)
             } else {
                 let t = (((point[0] - first[0]) * dx + (point[1] - first[1]) * dy) / len_sq)
                     .clamp(0.0, 1.0);
                 let proj_x = first[0] + t * dx;
                 let proj_y = first[1] + t * dy;
-                ((point[0] - proj_x).powi(2) + (point[1] - proj_y).powi(2)).sqrt()
+                (point[0] - proj_x).powi(2) + (point[1] - proj_y).powi(2)
             };
 
-            if dist > max_dist {
-                max_dist = dist;
-                furthest_index = index;
+            if dist_sq > max_dist_sq {
+                max_dist_sq = dist_sq;
+                // Retain the original rounded-distance tie break.
+                let dist = dist_sq.sqrt();
+                if dist > max_dist {
+                    max_dist = dist;
+                    furthest_index = index;
+                }
             }
         }
 

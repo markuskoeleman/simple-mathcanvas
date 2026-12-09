@@ -1,4 +1,4 @@
-use crate::app::document::TileCoord;
+use crate::app::document::{TileCoord, TileRange};
 use crate::{TILE_SIZE_PX, WRITING_ZOOM, app::damage::PixelRect};
 use tiny_skia::Transform;
 use winit::dpi::PhysicalPosition;
@@ -53,32 +53,26 @@ impl Camera {
         ]
     }
 
-    pub fn tile_coords_for_screen_rect(&self, rect: PixelRect) -> Vec<TileCoord> {
-        if rect.x0 >= rect.x1 || rect.y0 >= rect.y1 {
-            return Vec::new();
-        }
-
+    pub fn tiles_for_screen_rect(&self, rect: PixelRect) -> TileRange {
         // PixelRect uses exclusive maxima. Integer Euclidean division gives
         // floor-based tile coordinates even when the camera pan is negative.
-        let min_x =
-            (i64::from(rect.x0) - i64::from(self.pan[0])).div_euclid(i64::from(TILE_SIZE_PX));
-        let min_y =
-            (i64::from(rect.y0) - i64::from(self.pan[1])).div_euclid(i64::from(TILE_SIZE_PX));
-        let max_x =
-            (i64::from(rect.x1) - 1 - i64::from(self.pan[0])).div_euclid(i64::from(TILE_SIZE_PX));
-        let max_y =
-            (i64::from(rect.y1) - 1 - i64::from(self.pan[1])).div_euclid(i64::from(TILE_SIZE_PX));
-
-        let mut coords = Vec::new();
-        for y in min_y..=max_y {
-            for x in min_x..=max_x {
-                coords.push(TileCoord {
-                    x: x.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                    y: y.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32,
-                });
-            }
+        let tile_x = |x: u32| {
+            (i64::from(x) - i64::from(self.pan[0])).div_euclid(i64::from(TILE_SIZE_PX)) as i32
+        };
+        let tile_y = |y: u32| {
+            (i64::from(y) - i64::from(self.pan[1])).div_euclid(i64::from(TILE_SIZE_PX)) as i32
+        };
+        debug_assert!(rect.x0 < rect.x1 && rect.y0 < rect.y1);
+        TileRange {
+            min: TileCoord {
+                x: tile_x(rect.x0),
+                y: tile_y(rect.y0),
+            },
+            max: TileCoord {
+                x: tile_x(rect.x1 - 1),
+                y: tile_y(rect.y1 - 1),
+            },
         }
-        coords
     }
 
     pub fn transform(&self) -> Transform {
