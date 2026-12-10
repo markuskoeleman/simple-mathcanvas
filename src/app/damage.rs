@@ -7,7 +7,7 @@ const MAX_DAMAGE_RECTS: usize = 24;
 
 // A rectangle describing the portion of the framebuffer that changed.
 // Coordinates use exclusive maximum bounds: x1 and y1 are not included.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct PixelRect {
     pub x0: u32,
     pub y0: u32,

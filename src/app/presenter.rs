@@ -562,6 +562,10 @@ impl Presenter {
         presented
     }
 
+    pub fn has_damage(&self) -> bool {
+        !self.pending_damage.is_empty()
+    }
+
     pub fn add_damage(&mut self, rect: PixelRect) {
         add_damage_rect(&mut self.pending_damage, rect);
     }

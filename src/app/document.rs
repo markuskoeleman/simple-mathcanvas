@@ -1,5 +1,5 @@
 use std::cell::OnceCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde::ser::SerializeSeq;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ pub struct TileCoord {
     pub y: i32,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub struct TileRange {
     pub min: TileCoord,
     pub max: TileCoord,
@@ -65,11 +65,30 @@ fn bounds_overlap(a: [f32; 4], b: [f32; 4]) -> bool {
 
 // Keep unusually wide strokes in a separate list to bound their index cost.
 const MAX_INDEX_CELLS: u64 = 64;
+const BULK_REMOVAL_MIN_STROKES: usize = 64;
 
 #[derive(Default)]
 struct SpatialIndex {
     stroke_ids_by_cell: HashMap<TileCoord, Vec<usize>>,
     wide_strokes: Vec<usize>,
+}
+
+#[derive(Default)]
+struct BucketMove {
+    prune: bool,
+    additions: Vec<usize>,
+}
+
+impl BucketMove {
+    fn apply(self, ids: &mut Vec<usize>, keep: impl FnMut(&usize) -> bool) {
+        if self.prune {
+            ids.retain(keep);
+        }
+        if !self.additions.is_empty() {
+            ids.extend(self.additions);
+            ids.sort_unstable();
+        }
+    }
 }
 
 fn insert_sorted(ids: &mut Vec<usize>, id: usize) {
@@ -115,6 +134,112 @@ impl SpatialIndex {
             }
         }
     }
+
+    fn relocate(&mut self, id: usize, before: [f32; 4], after: [f32; 4]) {
+        let old_cells = TileRange::from_bounds(before, SPATIAL_CELL_WORLD_SIZE);
+        let new_cells = TileRange::from_bounds(after, SPATIAL_CELL_WORLD_SIZE);
+        if old_cells == new_cells
+            || (old_cells.len() > MAX_INDEX_CELLS && new_cells.len() > MAX_INDEX_CELLS)
+        {
+            return;
+        }
+        self.remove(id, before);
+        self.insert(id, after);
+    }
+
+    // Batch the index updates for large moves so dense buckets are filtered
+    // and sorted once. An unchanged bucket needs no scratch storage.
+    fn relocate_group(&mut self, entries: &[Option<StrokeEntry>], moved: &[MovedStroke]) {
+        let mut buckets = HashMap::<TileCoord, BucketMove>::new();
+        let mut wide = BucketMove::default();
+        for change in moved {
+            let old = TileRange::from_bounds(change.other_position.bounds, SPATIAL_CELL_WORLD_SIZE);
+            let new = TileRange::from_bounds(
+                entries[change.id]
+                    .as_ref()
+                    .expect("moved stroke must be live")
+                    .stroke
+                    .bounds,
+                SPATIAL_CELL_WORLD_SIZE,
+            );
+            if old == new {
+                continue;
+            }
+
+            let was_wide = old.len() > MAX_INDEX_CELLS;
+            let is_wide = new.len() > MAX_INDEX_CELLS;
+            if was_wide {
+                wide.prune |= !is_wide;
+            } else {
+                for cell in old.coords().filter(|&cell| is_wide || !new.contains(cell)) {
+                    buckets.entry(cell).or_default().prune = true;
+                }
+            }
+            if is_wide {
+                if !was_wide {
+                    wide.additions.push(change.id);
+                }
+            } else {
+                for cell in new.coords().filter(|&cell| was_wide || !old.contains(cell)) {
+                    buckets.entry(cell).or_default().additions.push(change.id);
+                }
+            }
+        }
+
+        let cells_for = |id: usize| {
+            let stroke = &entries[id]
+                .as_ref()
+                .expect("indexed stroke must be live")
+                .stroke;
+            TileRange::from_bounds(stroke.bounds, SPATIAL_CELL_WORLD_SIZE)
+        };
+        for (cell, change) in buckets {
+            let bucket = self.stroke_ids_by_cell.entry(cell).or_default();
+            change.apply(bucket, |&id| {
+                let cells = cells_for(id);
+                cells.len() <= MAX_INDEX_CELLS && cells.contains(cell)
+            });
+            if bucket.is_empty() {
+                self.stroke_ids_by_cell.remove(&cell);
+            }
+        }
+        wide.apply(&mut self.wide_strokes, |&id| {
+            cells_for(id).len() > MAX_INDEX_CELLS
+        });
+    }
+
+    // Removing many selected strokes one at a time would repeatedly shift a
+    // dense cell's sorted ID array. Filter each affected bucket once instead.
+    fn remove_missing(
+        &mut self,
+        entries: &[Option<StrokeEntry>],
+        bounds: impl Iterator<Item = [f32; 4]>,
+    ) {
+        let mut affected = HashSet::new();
+        let mut has_wide_strokes = false;
+        for bounds in bounds {
+            let cells = TileRange::from_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
+            if cells.len() > MAX_INDEX_CELLS {
+                has_wide_strokes = true;
+            } else {
+                affected.extend(cells.coords());
+            }
+        }
+
+        for cell in affected {
+            if let std::collections::hash_map::Entry::Occupied(mut bucket) =
+                self.stroke_ids_by_cell.entry(cell)
+            {
+                bucket.get_mut().retain(|&id| entries[id].is_some());
+                if bucket.get().is_empty() {
+                    bucket.remove();
+                }
+            }
+        }
+        if has_wide_strokes {
+            self.wide_strokes.retain(|&id| entries[id].is_some());
+        }
+    }
 }
 
 // Geometry and its cached tiny-skia path share one stable document slot.
@@ -126,11 +251,11 @@ pub struct StrokeEntry {
 
 impl StrokeEntry {
     pub fn path(&self) -> &Path {
-        // Loaded strokes build a render path only when they are first drawn.
+        // Strokes without a cached path build one when they are first drawn.
         self.path.get_or_init(|| {
             self.stroke
                 .build_render_path()
-                .expect("stroke path geometry was validated at load")
+                .expect("stroke path geometry was validated before insertion")
         })
     }
 }
@@ -143,6 +268,19 @@ struct StrokeChange {
     held: Option<StrokeEntry>,
 }
 
+struct MovedStroke {
+    id: usize,
+    // Keep exact coordinates for history. Adding an inverse float offset
+    // can round differently. Raster paths are rebuilt lazily when needed.
+    other_position: VectorStroke,
+}
+
+struct PastedStrokes {
+    first_id: usize,
+    count: usize,
+    held: Vec<StrokeEntry>,
+}
+
 // Keep the common one-stroke drawing edit compact: it stores only an ID while
 // the stroke is live, and allocates a Box only while the stroke is undone.
 // Erasing remains one grouped edit with a Vec of all affected strokes.
@@ -153,6 +291,14 @@ enum Edit {
     },
     StrokesErased {
         changes: Vec<StrokeChange>,
+    },
+    StrokesDeleted {
+        changes: Vec<StrokeChange>,
+    },
+    StrokesPasted(Box<PastedStrokes>),
+    StrokesMoved(Vec<MovedStroke>),
+    StrokesRecolored {
+        previous_colors: Vec<(usize, [u8; 4])>,
     },
 }
 
@@ -205,6 +351,107 @@ impl Document {
             held: None,
         });
         (stroke_id, bounds)
+    }
+
+    pub fn paste_strokes(&mut self, strokes: Vec<VectorStroke>) -> std::ops::Range<usize> {
+        self.finish_erase();
+        let first_id = self.entries.len();
+        let count = strokes.len();
+        if count != 0 {
+            self.entries.reserve(count);
+            for stroke in strokes {
+                self.append_stroke_untracked(stroke, OnceCell::new());
+            }
+            self.commit_edit(Edit::StrokesPasted(Box::new(PastedStrokes {
+                first_id,
+                count,
+                held: Vec::new(),
+            })));
+        }
+        first_id..self.entries.len()
+    }
+
+    pub fn move_strokes(
+        &mut self,
+        ids: &[usize],
+        offset: [f32; 2],
+        on_move: impl FnMut(&VectorStroke, &VectorStroke),
+    ) -> bool {
+        if ids.is_empty() || offset == [0.0, 0.0] || self.active_erase.is_some() {
+            return false;
+        }
+        debug_assert!(
+            ids.windows(2).all(|pair| pair[0] < pair[1]),
+            "expected ordered, unique selection IDs"
+        );
+        // Validate the entire move before changing the document or its index.
+        let mut moved = Vec::with_capacity(ids.len());
+        for &id in ids {
+            let Some(other_position) = self.stroke(id).and_then(|stroke| stroke.translated(offset))
+            else {
+                return false;
+            };
+            moved.push(MovedStroke { id, other_position });
+        }
+        self.swap_stroke_positions(&mut moved, on_move);
+        self.commit_edit(Edit::StrokesMoved(moved));
+        true
+    }
+
+    fn swap_stroke_positions(
+        &mut self,
+        moved: &mut [MovedStroke],
+        mut on_move: impl FnMut(&VectorStroke, &VectorStroke),
+    ) {
+        let bulk = moved.len() >= BULK_REMOVAL_MIN_STROKES;
+        for change in moved.iter_mut() {
+            let entry = self.entries[change.id]
+                .as_mut()
+                .expect("moved stroke must be live");
+            std::mem::swap(&mut entry.stroke, &mut change.other_position);
+            entry.path.take();
+            if !bulk {
+                self.spatial_index.relocate(
+                    change.id,
+                    change.other_position.bounds,
+                    entry.stroke.bounds,
+                );
+            }
+            on_move(&change.other_position, &entry.stroke);
+        }
+        if bulk {
+            self.spatial_index.relocate_group(&self.entries, moved);
+        }
+    }
+
+    pub fn recolor_strokes(
+        &mut self,
+        ids: &[usize],
+        [red, green, blue]: [u8; 3],
+        mut on_change: impl FnMut(&VectorStroke),
+    ) -> bool {
+        let mut previous_colors = Vec::new();
+        for &id in ids {
+            let Some(entry) = self.entries.get_mut(id).and_then(Option::as_mut) else {
+                continue;
+            };
+            let old = entry.stroke.color;
+            let new = [red, green, blue, old[3]];
+            if old != new {
+                previous_colors.push((id, old));
+                entry.stroke.color = new;
+                on_change(&entry.stroke);
+            }
+        }
+        if previous_colors.is_empty() {
+            return false;
+        }
+        self.commit_edit(Edit::StrokesRecolored { previous_colors });
+        true
+    }
+
+    pub fn stroke(&self, id: usize) -> Option<&VectorStroke> {
+        Some(&self.entries.get(id)?.as_ref()?.stroke)
     }
 
     // Loading a document must not populate the interactive undo history.
@@ -295,6 +542,39 @@ impl Document {
         }
     }
 
+    // A pick query covers only a few cells. Search their ordered buckets from
+    // the end and stop once the remaining strokes are below the best hit.
+    pub fn pick_topmost_stroke(
+        &self,
+        bounds: [f32; 4],
+        mut touches: impl FnMut(&VectorStroke) -> bool,
+    ) -> Option<(usize, [f32; 4])> {
+        let mut top = None;
+        let mut visit_bucket = |ids: &[usize]| {
+            for &id in ids.iter().rev() {
+                if top.is_some_and(|(best, _)| id <= best) {
+                    break;
+                }
+                let stroke = &self.entries[id]
+                    .as_ref()
+                    .expect("indexed stroke must be live")
+                    .stroke;
+                if bounds_overlap(stroke.bounds, bounds) && touches(stroke) {
+                    top = Some((id, stroke.bounds));
+                    break;
+                }
+            }
+        };
+        let cells = TileRange::from_bounds(bounds, SPATIAL_CELL_WORLD_SIZE);
+        for cell in cells.coords() {
+            if let Some(ids) = self.spatial_index.stroke_ids_by_cell.get(&cell) {
+                visit_bucket(ids);
+            }
+        }
+        visit_bucket(&self.spatial_index.wide_strokes);
+        top
+    }
+
     // Begin one grouped eraser gesture. Individual pointer movements can then
     // add removed strokes to the same edit without creating many undo steps.
     pub fn begin_erase(&mut self) {
@@ -345,6 +625,40 @@ impl Document {
         removed_bounds
     }
 
+    pub fn delete_selected_strokes(&mut self, ids: &[usize]) -> bool {
+        self.finish_erase();
+        let bulk_removal = ids.len() >= BULK_REMOVAL_MIN_STROKES;
+        let changes: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| {
+                let entry = if bulk_removal {
+                    self.entries.get_mut(id)?.take()?
+                } else {
+                    self.take_stroke_entry(id)?
+                };
+                Some(StrokeChange {
+                    id,
+                    held: Some(entry),
+                })
+            })
+            .collect();
+
+        if changes.is_empty() {
+            return false;
+        }
+        if bulk_removal {
+            self.live_count -= changes.len();
+            self.spatial_index.remove_missing(
+                &self.entries,
+                changes
+                    .iter()
+                    .filter_map(|change| change.held.as_ref().map(|entry| entry.stroke.bounds)),
+            );
+        }
+        self.commit_edit(Edit::StrokesDeleted { changes });
+        true
+    }
+
     // Finish the grouped eraser edit. Returns true when it contained at least
     // one actual removal and therefore created an undo step.
     pub fn finish_erase(&mut self) -> bool {
@@ -385,67 +699,143 @@ impl Document {
     // calculate screen-space damage without cloning stroke geometry.
     fn toggle_edit<F>(&mut self, edit: &mut Edit, on_change: &mut F)
     where
-        F: FnMut(&VectorStroke),
+        F: FnMut(&VectorStroke, Option<&VectorStroke>),
     {
         match edit {
             Edit::StrokeAdded { id, held } => {
                 if let Some(entry) = held.take() {
-                    on_change(&entry.stroke);
+                    on_change(&entry.stroke, None);
                     self.restore_stroke_entry(*id, *entry);
                 } else {
                     let entry = self
                         .take_stroke_entry(*id)
                         .expect("history stroke must be present in its document slot");
-                    on_change(&entry.stroke);
+                    on_change(&entry.stroke, None);
                     *held = Some(Box::new(entry));
                 }
             }
-            Edit::StrokesErased { changes } => {
+            Edit::StrokesDeleted { changes }
+                if changes.len() >= BULK_REMOVAL_MIN_STROKES && changes[0].held.is_none() =>
+            {
+                for change in changes.iter_mut() {
+                    let entry = self.entries[change.id]
+                        .take()
+                        .expect("deleted stroke must be live");
+                    on_change(&entry.stroke, None);
+                    change.held = Some(entry);
+                }
+                self.live_count -= changes.len();
+                self.spatial_index.remove_missing(
+                    &self.entries,
+                    changes
+                        .iter()
+                        .filter_map(|change| change.held.as_ref().map(|entry| entry.stroke.bounds)),
+                );
+            }
+            Edit::StrokesErased { changes } | Edit::StrokesDeleted { changes } => {
                 for change in changes {
                     if let Some(entry) = change.held.take() {
-                        on_change(&entry.stroke);
+                        on_change(&entry.stroke, None);
                         self.restore_stroke_entry(change.id, entry);
                     } else {
                         let entry = self
                             .take_stroke_entry(change.id)
                             .expect("history stroke must be present in its document slot");
-                        on_change(&entry.stroke);
+                        on_change(&entry.stroke, None);
                         change.held = Some(entry);
                     }
+                }
+            }
+            Edit::StrokesPasted(paste) => {
+                let ids = paste.first_id..paste.first_id + paste.count;
+                if paste.held.is_empty() {
+                    paste.held.reserve_exact(paste.count);
+                    let bulk_removal = paste.count >= BULK_REMOVAL_MIN_STROKES;
+                    for id in ids {
+                        let entry = if bulk_removal {
+                            self.entries[id].take()
+                        } else {
+                            self.take_stroke_entry(id)
+                        }
+                        .expect("pasted stroke must be live");
+                        on_change(&entry.stroke, None);
+                        paste.held.push(entry);
+                    }
+                    if bulk_removal {
+                        self.live_count -= paste.count;
+                        self.spatial_index.remove_missing(
+                            &self.entries,
+                            paste.held.iter().map(|entry| entry.stroke.bounds),
+                        );
+                    }
+                } else {
+                    for (id, entry) in ids.zip(std::mem::take(&mut paste.held)) {
+                        on_change(&entry.stroke, None);
+                        self.restore_stroke_entry(id, entry);
+                    }
+                }
+            }
+            Edit::StrokesMoved(moved) => {
+                self.swap_stroke_positions(moved, |before, after| on_change(before, Some(after)));
+            }
+            Edit::StrokesRecolored { previous_colors } => {
+                for (id, previous) in previous_colors {
+                    let entry = self.entries[*id]
+                        .as_mut()
+                        .expect("recolored stroke must be live");
+                    std::mem::swap(&mut entry.stroke.color, previous);
+                    on_change(&entry.stroke, None);
                 }
             }
         }
     }
 
-    pub fn undo<F>(&mut self, mut on_change: F) -> bool
-    where
-        F: FnMut(&VectorStroke),
-    {
-        // The application normally calls this only while idle. Refuse to split
-        // an in-progress eraser gesture if another caller forgets that rule.
-        if self.active_erase.is_some() {
-            return false;
-        }
-        let Some(mut edit) = self.undo_stack.pop() else {
-            return false;
+    pub fn selection_history_stroke_count(&self, redo: bool) -> usize {
+        let stack = if redo {
+            &self.redo_stack
+        } else {
+            &self.undo_stack
         };
-        self.toggle_edit(&mut edit, &mut on_change);
-        self.redo_stack.push(edit);
-        true
+        match stack.last() {
+            Some(Edit::StrokesDeleted { changes }) => changes.len(),
+            Some(Edit::StrokesPasted(paste)) => paste.count,
+            Some(Edit::StrokesMoved(moved)) => moved.len(),
+            Some(Edit::StrokesRecolored { previous_colors }) => previous_colors.len(),
+            _ => 0,
+        }
     }
 
-    pub fn redo<F>(&mut self, mut on_change: F) -> bool
-    where
-        F: FnMut(&VectorStroke),
-    {
+    pub fn undo(&mut self, on_change: impl FnMut(&VectorStroke)) -> bool {
+        self.apply_history(false, visit_changed_strokes(on_change))
+    }
+
+    pub fn redo(&mut self, on_change: impl FnMut(&VectorStroke)) -> bool {
+        self.apply_history(true, visit_changed_strokes(on_change))
+    }
+
+    pub fn apply_history(
+        &mut self,
+        redo: bool,
+        mut on_change: impl FnMut(&VectorStroke, Option<&VectorStroke>),
+    ) -> bool {
         if self.active_erase.is_some() {
             return false;
         }
-        let Some(mut edit) = self.redo_stack.pop() else {
+        let source = if redo {
+            &mut self.redo_stack
+        } else {
+            &mut self.undo_stack
+        };
+        let Some(mut edit) = source.pop() else {
             return false;
         };
         self.toggle_edit(&mut edit, &mut on_change);
-        self.undo_stack.push(edit);
+        let destination = if redo {
+            &mut self.undo_stack
+        } else {
+            &mut self.redo_stack
+        };
+        destination.push(edit);
         true
     }
 
@@ -525,6 +915,17 @@ impl Document {
         }
 
         Ok((document, view_center))
+    }
+}
+
+fn visit_changed_strokes(
+    mut visit: impl FnMut(&VectorStroke),
+) -> impl FnMut(&VectorStroke, Option<&VectorStroke>) {
+    move |before, after| {
+        visit(before);
+        if let Some(after) = after {
+            visit(after);
+        }
     }
 }
 
@@ -626,6 +1027,26 @@ pub struct VectorStroke {
 }
 
 impl VectorStroke {
+    pub fn translated(&self, offset: [f32; 2]) -> Option<Self> {
+        fn translate(point: &mut [f32; 2], offset: [f32; 2]) {
+            point[0] += offset[0];
+            point[1] += offset[1];
+        }
+
+        let mut stroke = self.clone();
+        let [dx, dy] = offset;
+        let [left, top, right, bottom] = stroke.bounds;
+        stroke.bounds = [left + dx, top + dy, right + dx, bottom + dy];
+        translate(&mut stroke.start, offset);
+        for segment in &mut stroke.segments {
+            translate(&mut segment.ctrl1, offset);
+            translate(&mut segment.ctrl2, offset);
+            translate(&mut segment.end, offset);
+        }
+        validate_persisted_stroke(&stroke).ok()?;
+        Some(stroke)
+    }
+
     pub fn from_raw_points(
         raw: &[[f32; 2]],
         width: f32,
@@ -943,5 +1364,49 @@ mod history_tests {
                 .collect::<Vec<_>>()
         );
         assert!(Document::deserialize_from_bytes(&bytes[..bytes.len() - 1]).is_err());
+    }
+
+    #[test]
+    fn large_move_updates_dense_buckets_and_preserves_draw_order() {
+        let mut document = Document::default();
+        for _ in 0..128 {
+            append_test_stroke(&mut document, 25.25);
+        }
+        for _ in 0..128 {
+            append_test_stroke(&mut document, 537.25);
+        }
+        let ids = (0..128).collect::<Vec<_>>();
+        let source = [0.0, -8.0, 100.0, 8.0];
+        let target = [512.0, -8.0, 612.0, 8.0];
+        let query = |document: &mut Document, bounds| {
+            let mut found = Vec::new();
+            document.for_each_stroke_intersecting(bounds, |id, _| found.push(id));
+            found
+        };
+        assert!(document.move_strokes(&ids, [512.0, 0.0], |_, _| {}));
+        assert!(query(&mut document, source).is_empty());
+        assert_eq!(query(&mut document, target), (0..256).collect::<Vec<_>>());
+
+        assert!(document.undo(|_| {}));
+        assert_eq!(query(&mut document, source), ids);
+        assert_eq!(query(&mut document, target), (128..256).collect::<Vec<_>>());
+        assert!(document.redo(|_| {}));
+        assert!(query(&mut document, source).is_empty());
+        assert_eq!(query(&mut document, target), (0..256).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn invalid_move_leaves_the_document_and_history_unchanged() {
+        let mut document = Document::default();
+        let first = append_test_stroke(&mut document, 25.0);
+        let second = append_test_stroke(&mut document, 5.0e37);
+        let before = document.serialize_for_save([0.0; 2]).unwrap();
+        assert!(
+            !document.move_strokes(&[first, second], [3.0e38, 0.0], |_, _| {
+                panic!("an invalid move must not update any strokes");
+            })
+        );
+        assert_eq!(document.serialize_for_save([0.0; 2]).unwrap(), before);
+        assert_eq!(document.selection_history_stroke_count(false), 0);
     }
 }

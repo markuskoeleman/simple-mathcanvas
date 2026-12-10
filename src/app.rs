@@ -7,6 +7,7 @@ pub mod geometry;
 pub mod interaction;
 pub mod persistence;
 pub mod presenter;
+mod selection;
 pub mod tile_renderer;
 
 use crate::app::document::VectorStroke;
@@ -63,6 +64,7 @@ pub struct MathCanvasApp {
     // its matching release, so it cannot turn into a drawing/erasing gesture.
     overview_pointer_suppressed: bool,
     interaction: Interaction,
+    selection: selection::Selection,
     // Temporary Shift-line preview damage, reused between pointer updates.
     straight_line_preview_damage: Vec<PixelRect>,
     drawing_preview_is_straight: bool,
@@ -95,6 +97,7 @@ impl Default for MathCanvasApp {
             overview_toggle_down: false,
             overview_pointer_suppressed: false,
             interaction: Interaction::default(),
+            selection: selection::Selection::default(),
             straight_line_preview_damage: Vec::new(),
             drawing_preview_is_straight: false,
             tile_renderer: TileRenderer::default(),
@@ -239,6 +242,9 @@ impl MathCanvasApp {
             || !matches!(&self.interaction.mode, InteractionMode::Idle)
         {
             return;
+        }
+        if self.selection.active {
+            self.clear_selection_outline();
         }
         self.command_bar.active = true;
         self.command_bar.input.clear();
@@ -881,6 +887,12 @@ impl MathCanvasApp {
     }
 
     fn update_brush_cursor(&self, event_loop: &dyn ActiveEventLoop) {
+        if self.selection.active {
+            if let Some(window) = &self.window {
+                window.set_cursor(Cursor::Icon(CursorIcon::Crosshair));
+            }
+            return;
+        }
         // Match the displayed brush diameter.
         let diameter = (self.interaction.stroke_width * self.camera.zoom).max(1.0);
         let radius = diameter * 0.5;
@@ -1045,6 +1057,9 @@ impl MathCanvasApp {
         // The shared canonical pixmap will now contain the overview image. Force
         // a complete writing-frame rebuild when restoring the saved camera.
         self.tile_renderer.mark_frame_dirty();
+        if self.selection.active {
+            self.selection.outline = [None; 4];
+        }
         if self.render_overview_frame() {
             self.presenter.mark_full_damage();
         }
@@ -1241,6 +1256,9 @@ impl MathCanvasApp {
         } else {
             self.straight_line_preview_damage.clear();
             self.drawing_preview_is_straight = false;
+            if !camera_preview_active && self.selection.active && !self.command_bar.active {
+                self.draw_selection_outline();
+            }
         }
         if self.command_bar.active {
             if let (Some(rect), Some(frame)) =
@@ -1269,6 +1287,12 @@ impl MathCanvasApp {
             return;
         }
 
+        let count = self.document.selection_history_stroke_count(redo);
+        if count > selection::PRECISE_DAMAGE_STROKE_LIMIT {
+            self.apply_bulk_history(redo, count);
+            return;
+        }
+
         let (changed, changed_bounds, damage_rects) = {
             let presenter = &self.presenter;
             let camera = &self.camera;
@@ -1293,6 +1317,9 @@ impl MathCanvasApp {
             return;
         }
 
+        if self.selection.active {
+            self.selection.clear();
+        }
         self.mark_document_dirty();
         for bounds in changed_bounds {
             self.tile_renderer.invalidate_bounds(bounds);

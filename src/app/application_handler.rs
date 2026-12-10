@@ -4,7 +4,9 @@ use std::time::Instant;
 
 use softbuffer::{Context, Surface};
 use winit::application::ApplicationHandler;
-use winit::event::{ButtonSource, ElementState, Ime, KeyEvent, MouseButton, WindowEvent};
+use winit::event::{
+    ButtonSource, ElementState, Ime, KeyEvent, MouseButton, PointerKind, WindowEvent,
+};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
 use winit::window::{Window, WindowAttributes, WindowId};
@@ -29,6 +31,9 @@ impl ApplicationHandler for MathCanvasApp {
             surface.resize(w, h).unwrap();
 
             self.presenter.set_frame_size(size.width, size.height);
+            if self.selection.active {
+                self.selection.outline = [None; 4];
+            }
         }
 
         // The persisted centre is independent of window dimensions. Convert it
@@ -126,6 +131,9 @@ impl ApplicationHandler for MathCanvasApp {
                     self.redraw_wanted = false;
 
                     self.presenter.set_frame_size(size.width, size.height);
+                    if self.selection.active {
+                        self.selection.outline = [None; 4];
+                    }
                     self.restore_initial_view_center_if_ready();
                     self.tile_renderer.clear_frame_damage();
 
@@ -190,6 +198,7 @@ impl ApplicationHandler for MathCanvasApp {
                         logical_key,
                         state,
                         text,
+                        repeat,
                         ..
                     },
                 ..
@@ -234,8 +243,12 @@ impl ApplicationHandler for MathCanvasApp {
                 }
 
                 if matches!(&logical_key, Key::Named(NamedKey::Escape)) {
-                    if pressed && self.view_mode.is_overview() {
-                        self.exit_overview(event_loop);
+                    if pressed {
+                        if self.view_mode.is_overview() {
+                            self.exit_overview(event_loop);
+                        } else if self.selection.active {
+                            self.leave_selection(event_loop);
+                        }
                     }
                     return;
                 }
@@ -247,6 +260,42 @@ impl ApplicationHandler for MathCanvasApp {
                 }
 
                 match logical_key {
+                    Key::Named(
+                        key @ (NamedKey::ArrowLeft
+                        | NamedKey::ArrowRight
+                        | NamedKey::ArrowUp
+                        | NamedKey::ArrowDown),
+                    ) if pressed
+                        && !repeat
+                        && self.selection.active
+                        && matches!(self.interaction.mode, InteractionMode::Idle) =>
+                    {
+                        let offset = match key {
+                            NamedKey::ArrowLeft => [-1.0, 0.0],
+                            NamedKey::ArrowRight => [1.0, 0.0],
+                            NamedKey::ArrowUp => [0.0, -1.0],
+                            NamedKey::ArrowDown => [0.0, 1.0],
+                            _ => unreachable!(),
+                        };
+                        self.move_selection(offset);
+                    }
+                    Key::Character(ref c) if pressed && !repeat && c.eq_ignore_ascii_case("s") => {
+                        self.toggle_selection(event_loop);
+                    }
+                    Key::Character(ref c)
+                        if pressed
+                            && self.selection.active
+                            && matches!(c.as_str(), "y" | "Y" | "d" | "D" | "p" | "P") =>
+                    {
+                        if !repeat && matches!(self.interaction.mode, InteractionMode::Idle) {
+                            match c.as_bytes()[0].to_ascii_lowercase() {
+                                b'y' => self.copy_selection(),
+                                b'd' => self.delete_selection(),
+                                b'p' => self.paste_selection(),
+                                _ => unreachable!(),
+                            }
+                        }
+                    }
                     Key::Character(ref c)
                         if pressed
                             && (c.eq_ignore_ascii_case("h")
@@ -282,7 +331,13 @@ impl ApplicationHandler for MathCanvasApp {
                             "9" => 8,
                             _ => unreachable!("guard only accepts palette digits 1-9"),
                         };
-                        self.select_stroke_color(palette_index, event_loop);
+                        if self.selection.active {
+                            if !repeat && matches!(self.interaction.mode, InteractionMode::Idle) {
+                                self.recolor_selection(palette_index);
+                            }
+                        } else {
+                            self.select_stroke_color(palette_index, event_loop);
+                        }
                     }
                     Key::Character(ref c) if c == " " => self.interaction.inputs.space = pressed,
                     Key::Character(ref c) if c.eq_ignore_ascii_case("i") => {
@@ -350,7 +405,13 @@ impl ApplicationHandler for MathCanvasApp {
                         let can_start_interaction =
                             matches!(&self.interaction.mode, InteractionMode::Idle);
 
-                        if is_primary_press
+                        if self.selection.active
+                            && is_primary_press
+                            && !self.interaction.inputs.space
+                            && can_start_interaction
+                        {
+                            self.start_selection_gesture(position);
+                        } else if is_primary_press
                             && self.interaction.inputs.erase
                             && !self.interaction.inputs.space
                             && can_start_interaction
@@ -381,12 +442,25 @@ impl ApplicationHandler for MathCanvasApp {
                             }
                         } else if (is_middle_press || is_primary_press) && can_start_interaction {
                             self.ensure_frame_current();
+                            if self.selection.active && self.clear_selection_outline() {
+                                self.schedule_redraw();
+                            }
                             self.interaction.mode = InteractionMode::Panning {
                                 origin: self.camera.pan,
                                 pointer_origin: [position.x, position.y],
                                 offset: [0, 0],
                             };
                         }
+                    }
+                    ElementState::Released
+                        if is_primary_press
+                            && matches!(
+                                &self.interaction.mode,
+                                InteractionMode::Selecting { .. }
+                                    | InteractionMode::MovingSelection { .. }
+                            ) =>
+                    {
+                        self.finish_selection_gesture(position);
                     }
                     ElementState::Released
                         if is_primary_press
@@ -440,8 +514,11 @@ impl ApplicationHandler for MathCanvasApp {
                                 // freehand preview. Its temporary line damage is tracked
                                 // separately in `straight_line_preview_damage`, so avoid
                                 // calculating damage for every sampled point here.
-                                let preview_points: &[[f32; 2]] =
-                                    if self.interaction.inputs.shift { &[] } else { &points };
+                                let preview_points: &[[f32; 2]] = if self.interaction.inputs.shift {
+                                    &[]
+                                } else {
+                                    &points
+                                };
                                 commit_damage = self.presenter.stroke_commit_damage_rects(
                                     &stroke,
                                     preview_points,
@@ -549,6 +626,9 @@ impl ApplicationHandler for MathCanvasApp {
                             needs_redraw = true;
                         }
                     }
+                    InteractionMode::Selecting { .. } | InteractionMode::MovingSelection { .. } => {
+                        needs_redraw = position != previous_position
+                    }
                     InteractionMode::Erasing => should_erase = true,
                     InteractionMode::Idle => {}
                 }
@@ -559,6 +639,18 @@ impl ApplicationHandler for MathCanvasApp {
                 if needs_redraw {
                     self.schedule_redraw();
                 }
+            }
+            WindowEvent::PointerLeft {
+                primary: true,
+                kind: PointerKind::Touch(_) | PointerKind::TabletTool(_),
+                ..
+            } if matches!(
+                self.interaction.mode,
+                InteractionMode::Selecting { .. } | InteractionMode::MovingSelection { .. }
+            ) =>
+            {
+                self.interaction.mode = InteractionMode::Idle;
+                self.schedule_redraw();
             }
             // Writing view has a fixed 1.0x zoom. F toggles the temporary,
             // read-only full-document overview instead of arbitrary wheel zoom.

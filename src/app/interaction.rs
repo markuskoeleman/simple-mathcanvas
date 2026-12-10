@@ -1,3 +1,5 @@
+use winit::dpi::PhysicalPosition;
+
 // Interaction and brush state.
 
 const DEFAULT_STROKE_WIDTH: f32 = 2.2;
@@ -32,6 +34,12 @@ pub enum InteractionMode {
         color: [u8; 4],
     },
     Erasing,
+    Selecting {
+        origin: [f32; 2],
+    },
+    MovingSelection {
+        origin: PhysicalPosition<f64>,
+    },
     Panning {
         origin: [i32; 2],
         pointer_origin: [f64; 2],

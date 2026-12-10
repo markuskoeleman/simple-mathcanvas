@@ -149,6 +149,19 @@ impl TileRenderer {
         }
     }
 
+    pub fn has_cached_tile_in_bounds(&self, bounds: [f32; 4]) -> bool {
+        let coords = tiles_touched_by_bounds(bounds);
+        if coords.len() <= self.rendered_tiles.len() as u64 {
+            coords
+                .coords()
+                .any(|coord| self.rendered_tiles.contains_key(&coord))
+        } else {
+            self.rendered_tiles
+                .keys()
+                .any(|&coord| coords.contains(coord))
+        }
+    }
+
     pub fn append_stroke_to_cached_tiles(
         &mut self,
         document: &Document,
