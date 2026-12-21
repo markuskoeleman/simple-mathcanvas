@@ -296,9 +296,17 @@ impl ApplicationHandler for MathCanvasApp {
                             && matches!(self.interaction.mode, InteractionMode::Idle) =>
                     {
                         self.toggle_print_guide();
+                        if self.show_print_guide && self.gap.active {
+                            self.leave_gap(event_loop);
+                        }
                     }
-                    Key::Character(ref c) if pressed && !repeat && c.eq_ignore_ascii_case("g") => {
-                        self.toggle_gap(self.interaction.inputs.shift, event_loop);
+                    Key::Character(ref c)
+                        if pressed
+                            && !repeat
+                            && !self.interaction.inputs.shift
+                            && c.eq_ignore_ascii_case("g") =>
+                    {
+                        self.toggle_gap(event_loop);
                     }
                     Key::Character(ref c) if pressed && !repeat && c.eq_ignore_ascii_case("s") => {
                         self.toggle_selection(event_loop);

@@ -3,6 +3,7 @@ use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 
 use super::document::EditRegion;
+use super::presenter::{GUIDE_WIDTH, PrintGuide};
 use super::selection::SelectionDamage;
 use super::{InteractionMode, MathCanvasApp, PixelRect};
 
@@ -41,16 +42,24 @@ fn resized_span(mut span: [f32; 2], edge: usize, x: f32) -> [f32; 2] {
 }
 
 impl MathCanvasApp {
-    pub(super) fn toggle_gap(&mut self, reset_span: bool, event_loop: &dyn ActiveEventLoop) {
+    pub(super) fn toggle_gap(&mut self, event_loop: &dyn ActiveEventLoop) {
         if !matches!(self.interaction.mode, InteractionMode::Idle) {
             return;
         }
-        if self.gap.active && !reset_span {
+        if self.gap.active {
             self.leave_gap(event_loop);
             return;
         }
 
-        if reset_span || self.gap.span.is_none() {
+        if self.show_print_guide {
+            if self.selection.active {
+                self.leave_selection(event_loop);
+            }
+            self.insert_page();
+            return;
+        }
+
+        if self.gap.span.is_none() {
             let Some((width, _)) = self.presenter.frame_dimensions() else {
                 return;
             };
@@ -133,6 +142,15 @@ impl MathCanvasApp {
             GapGesture::Insert { .. } => {}
         }
         self.schedule_redraw();
+    }
+
+    fn insert_page(&mut self) {
+        let y = self.screen_to_world(self.camera.cursor_screen)[1];
+        let [top, bottom] = PrintGuide::page_bounds(y.floor() as i64);
+        let span = [0.0, GUIDE_WIDTH as f32];
+        if let Some(ids) = self.document.strokes_below_gap(span, top as f32) {
+            self.insert_gap(ids, (bottom - top) as f32);
+        }
     }
 
     fn insert_gap(&mut self, ids: Vec<usize>, dy: f32) {
@@ -268,6 +286,24 @@ mod tests {
         app.gap.span = Some([15.0, 210.0]);
         app.tile_renderer.mark_frame_dirty();
         app
+    }
+
+    #[test]
+    fn page_insertion_uses_rulers_and_the_page_under_the_pointer() {
+        let mut app = gap_app();
+        app.camera.pan_by(0, -2300);
+        app.camera.update_cursor(PhysicalPosition::new(80.0, 33.0));
+        let above = append(&mut app, 50.0, 2300.0);
+        let inside = append(&mut app, 1400.0, 2400.0);
+        let outside = append(&mut app, 1700.0, 2500.0);
+        app.insert_page();
+        assert_eq!(app.document.stroke(above).unwrap().start[1], 2300.0);
+        assert_eq!(app.document.stroke(inside).unwrap().start[1], 4732.0);
+        assert_eq!(app.document.stroke(outside).unwrap().start[1], 2500.0);
+        app.apply_history(false);
+        assert_eq!(app.document.stroke(inside).unwrap().start[1], 2400.0);
+        assert_eq!(PrintGuide::page_bounds(-1), [-2333, 0]);
+        assert_eq!(PrintGuide::page_bounds(4665), [4665, 6998]);
     }
 
     #[test]

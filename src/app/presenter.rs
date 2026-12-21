@@ -24,7 +24,7 @@ fn convert_row(destination: &mut [u32], source_rgba: &[u8], xor: u32) {
 }
 
 // A4 with 10 mm margins leaves a 190 x 277 mm writing area.
-const GUIDE_WIDTH: i64 = 1600;
+pub(super) const GUIDE_WIDTH: i64 = 1600;
 const TICK_LENGTH: i64 = 20;
 
 pub(super) struct PrintGuide {
@@ -33,6 +33,22 @@ pub(super) struct PrintGuide {
 }
 
 impl PrintGuide {
+    const STEP: i64 = GUIDE_WIDTH * 277;
+
+    fn boundary(page: i64) -> i64 {
+        (page * Self::STEP + 95).div_euclid(190)
+    }
+
+    // Invert the rounded boundary so a tick belongs to the page starting there.
+    fn page_at(y: i64) -> i64 {
+        (y * 190 + 94).div_euclid(Self::STEP)
+    }
+
+    pub(super) fn page_bounds(y: i64) -> [i64; 2] {
+        let page = Self::page_at(y);
+        [Self::boundary(page), Self::boundary(page + 1)]
+    }
+
     // Use identical clipping for drawing and for restoring the pixels on toggle.
     pub fn strips(&self, rect: PixelRect, mut emit: impl FnMut(PixelRect)) {
         let bottom = rect.y1.min(self.bottom);
@@ -59,10 +75,9 @@ impl PrintGuide {
             }
             // Round each boundary from its absolute page index, so fractional
             // page heights don't accumulate error above or below the origin.
-            const STEP: i64 = GUIDE_WIDTH * 277;
-            let mut page = ((i64::from(rect.y0) - top) * 190).div_euclid(STEP);
+            let mut page = Self::page_at(i64::from(rect.y0) - top);
             loop {
-                let y = top + (page * STEP + 95).div_euclid(190);
+                let y = top + Self::boundary(page);
                 if y >= i64::from(bottom) {
                     break;
                 }
