@@ -2,7 +2,7 @@ use tiny_skia::PremultipliedColorU8;
 use winit::dpi::PhysicalPosition;
 use winit::event_loop::ActiveEventLoop;
 
-use super::document::VectorStroke;
+use super::document::{EditRegion, VectorStroke};
 use super::geometry::{ERASER_FLATNESS_PX, stroke_touched_by_eraser};
 use super::{InteractionMode, MathCanvasApp, PixelRect, Presenter, STROKE_PALETTE};
 use crate::app::camera::Camera;
@@ -82,14 +82,14 @@ fn translate_bounds([left, top, right, bottom]: [f32; 4], [x, y]: [f32; 2]) -> [
 
 // Large edits accumulate one clipped damage region in linear time. Small
 // edits use narrow per-curve damage to keep disjoint or diagonal edits cheap.
-struct SelectionDamage {
+pub(super) struct SelectionDamage {
     precise: bool,
     rects: Vec<PixelRect>,
     bounds: Option<[f32; 4]>,
 }
 
 impl SelectionDamage {
-    fn new(stroke_count: usize) -> Self {
+    pub(super) fn new(stroke_count: usize) -> Self {
         Self {
             precise: stroke_count <= PRECISE_DAMAGE_STROKE_LIMIT,
             rects: Vec::new(),
@@ -97,7 +97,7 @@ impl SelectionDamage {
         }
     }
 
-    fn add(&mut self, stroke: &VectorStroke, presenter: &Presenter, camera: &Camera) {
+    pub(super) fn add(&mut self, stroke: &VectorStroke, presenter: &Presenter, camera: &Camera) {
         if self.precise {
             presenter.add_stroke_damage(stroke, camera, &mut self.rects);
         } else {
@@ -128,7 +128,11 @@ impl MathCanvasApp {
             self.leave_selection(event_loop);
         } else {
             self.selection.active = true;
-            self.update_brush_cursor(event_loop);
+            if self.gap.active {
+                self.leave_gap(event_loop);
+            } else {
+                self.update_brush_cursor(event_loop);
+            }
         }
     }
 
@@ -253,17 +257,7 @@ impl MathCanvasApp {
         }
 
         let color = PremultipliedColorU8::from_rgba(83, 200, 255, 255).unwrap();
-        for rect in outline.into_iter().flatten() {
-            if let Some(frame) = self.presenter.frame_mut() {
-                let width = width as usize;
-                let rows =
-                    &mut frame.pixels_mut()[rect.y0 as usize * width..rect.y1 as usize * width];
-                for row in rows.chunks_exact_mut(width) {
-                    row[rect.x0 as usize..rect.x1 as usize].fill(color);
-                }
-            }
-            self.presenter.add_damage(rect);
-        }
+        self.presenter.paint_overlay(outline, color);
     }
 
     pub(super) fn copy_selection(&mut self) {
@@ -281,6 +275,11 @@ impl MathCanvasApp {
             strokes,
             anchor: [left, top],
         });
+    }
+
+    pub(super) fn cut_selection(&mut self) {
+        self.copy_selection();
+        self.delete_selection();
     }
 
     pub(super) fn delete_selection(&mut self) {
@@ -381,15 +380,16 @@ impl MathCanvasApp {
         let renderer = &mut self.tile_renderer;
         let presenter = &self.presenter;
         let camera = &self.camera;
-        let changed = self.document.apply_history(redo, |before, after| {
-            source.add(before, presenter, camera);
-            renderer.invalidate_bounds(before.bounds);
-            if let Some(after) = after {
-                destination.add(after, presenter, camera);
-                renderer.invalidate_bounds(after.bounds);
-            }
+        let changed = self.document.apply_history(redo, |stroke, region| {
+            let damage = match region {
+                EditRegion::Source => &mut source,
+                EditRegion::Destination => &mut destination,
+            };
+            damage.add(stroke, presenter, camera);
+            renderer.invalidate_bounds(stroke.bounds);
         });
         if changed {
+            self.gap.invalidate_cut_check();
             if self.selection.active {
                 self.selection.clear();
             }
@@ -397,7 +397,10 @@ impl MathCanvasApp {
         }
     }
 
-    fn finish_selection_edit(&mut self, damages: impl IntoIterator<Item = SelectionDamage>) {
+    pub(super) fn finish_selection_edit(
+        &mut self,
+        damages: impl IntoIterator<Item = SelectionDamage>,
+    ) {
         self.mark_document_dirty();
         for damage in damages {
             for rect in damage.rects(&self.presenter, &self.camera) {
@@ -524,6 +527,35 @@ mod tests {
         assert_eq!(app.document.live_entries().count(), 4);
         app.apply_history(true);
         assert_eq!(app.document.live_entries().count(), 2);
+    }
+
+    #[test]
+    fn cut_can_be_pasted_and_undone_as_a_group() {
+        let mut app = app_with_selection();
+        let first = append(&mut app, 30.0, 30.0, [220, 100, 50, 180]);
+        let second = append(&mut app, 50.0, 45.0, [180, 90, 160, 255]);
+        app.finish_selection([15.0, 15.0], PhysicalPosition::new(75.0, 60.0));
+
+        app.cut_selection();
+        assert!(app.selection.ids.is_empty());
+        assert_eq!(app.document.live_entries().count(), 0);
+
+        app.cut_selection();
+        app.camera.cursor_screen = PhysicalPosition::new(100.0, 120.0);
+        app.paste_selection();
+        assert_eq!(app.selection.bounds.unwrap()[..2], [100.0, 120.0]);
+        let colors: Vec<_> = app
+            .document
+            .live_entries()
+            .map(|entry| entry.stroke.color)
+            .collect();
+        assert_eq!(colors, [[220, 100, 50, 180], [180, 90, 160, 255]]);
+
+        app.apply_history(false);
+        assert_eq!(app.document.live_entries().count(), 0);
+        app.apply_history(false);
+        assert_eq!(app.document.stroke(first).unwrap().start, [30.0, 30.0]);
+        assert_eq!(app.document.stroke(second).unwrap().start, [50.0, 45.0]);
     }
 
     #[test]

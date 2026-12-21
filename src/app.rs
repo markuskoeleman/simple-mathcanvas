@@ -3,6 +3,7 @@ pub mod camera;
 pub mod command_bar;
 pub mod damage;
 pub mod document;
+mod gap;
 pub mod geometry;
 pub mod interaction;
 pub mod persistence;
@@ -65,6 +66,7 @@ pub struct MathCanvasApp {
     overview_pointer_suppressed: bool,
     interaction: Interaction,
     selection: selection::Selection,
+    gap: gap::GapTool,
     // Temporary Shift-line preview damage, reused between pointer updates.
     straight_line_preview_damage: Vec<PixelRect>,
     drawing_preview_is_straight: bool,
@@ -98,6 +100,7 @@ impl Default for MathCanvasApp {
             overview_pointer_suppressed: false,
             interaction: Interaction::default(),
             selection: selection::Selection::default(),
+            gap: gap::GapTool::default(),
             straight_line_preview_damage: Vec::new(),
             drawing_preview_is_straight: false,
             tile_renderer: TileRenderer::default(),
@@ -245,6 +248,9 @@ impl MathCanvasApp {
         }
         if self.selection.active {
             self.clear_selection_outline();
+        }
+        if self.gap.active {
+            self.clear_gap_outline();
         }
         self.command_bar.active = true;
         self.command_bar.input.clear();
@@ -887,7 +893,7 @@ impl MathCanvasApp {
     }
 
     fn update_brush_cursor(&self, event_loop: &dyn ActiveEventLoop) {
-        if self.selection.active {
+        if self.selection.active || self.gap.active {
             if let Some(window) = &self.window {
                 window.set_cursor(Cursor::Icon(CursorIcon::Crosshair));
             }
@@ -1059,6 +1065,9 @@ impl MathCanvasApp {
         self.tile_renderer.mark_frame_dirty();
         if self.selection.active {
             self.selection.outline = [None; 4];
+        }
+        if self.gap.active {
+            self.gap.outline = [None; 4];
         }
         if self.render_overview_frame() {
             self.presenter.mark_full_damage();
@@ -1256,8 +1265,12 @@ impl MathCanvasApp {
         } else {
             self.straight_line_preview_damage.clear();
             self.drawing_preview_is_straight = false;
-            if !camera_preview_active && self.selection.active && !self.command_bar.active {
-                self.draw_selection_outline();
+            if !camera_preview_active && !self.command_bar.active {
+                if self.selection.active {
+                    self.draw_selection_outline();
+                } else if self.gap.active {
+                    self.draw_gap_outline();
+                }
             }
         }
         if self.command_bar.active {
@@ -1320,6 +1333,7 @@ impl MathCanvasApp {
         if self.selection.active {
             self.selection.clear();
         }
+        self.gap.invalidate_cut_check();
         self.mark_document_dirty();
         for bounds in changed_bounds {
             self.tile_renderer.invalidate_bounds(bounds);

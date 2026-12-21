@@ -1,5 +1,7 @@
 use winit::dpi::PhysicalPosition;
 
+use super::gap::GapGesture;
+
 // Interaction and brush state.
 
 const DEFAULT_STROKE_WIDTH: f32 = 2.2;
@@ -40,6 +42,7 @@ pub enum InteractionMode {
     MovingSelection {
         origin: PhysicalPosition<f64>,
     },
+    Spacing(GapGesture),
     Panning {
         origin: [i32; 2],
         pointer_origin: [f64; 2],

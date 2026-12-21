@@ -34,6 +34,9 @@ impl ApplicationHandler for MathCanvasApp {
             if self.selection.active {
                 self.selection.outline = [None; 4];
             }
+            if self.gap.active {
+                self.gap.outline = [None; 4];
+            }
         }
 
         // The persisted centre is independent of window dimensions. Convert it
@@ -133,6 +136,9 @@ impl ApplicationHandler for MathCanvasApp {
                     self.presenter.set_frame_size(size.width, size.height);
                     if self.selection.active {
                         self.selection.outline = [None; 4];
+                    }
+                    if self.gap.active {
+                        self.gap.outline = [None; 4];
                     }
                     self.restore_initial_view_center_if_ready();
                     self.tile_renderer.clear_frame_damage();
@@ -246,6 +252,8 @@ impl ApplicationHandler for MathCanvasApp {
                     if pressed {
                         if self.view_mode.is_overview() {
                             self.exit_overview(event_loop);
+                        } else if self.gap.active {
+                            self.leave_gap(event_loop);
                         } else if self.selection.active {
                             self.leave_selection(event_loop);
                         }
@@ -279,17 +287,24 @@ impl ApplicationHandler for MathCanvasApp {
                         };
                         self.move_selection(offset);
                     }
+                    Key::Character(ref c) if pressed && !repeat && c.eq_ignore_ascii_case("g") => {
+                        self.toggle_gap(self.interaction.inputs.shift, event_loop);
+                    }
                     Key::Character(ref c) if pressed && !repeat && c.eq_ignore_ascii_case("s") => {
                         self.toggle_selection(event_loop);
                     }
                     Key::Character(ref c)
                         if pressed
                             && self.selection.active
-                            && matches!(c.as_str(), "y" | "Y" | "d" | "D" | "p" | "P") =>
+                            && matches!(
+                                c.as_str(),
+                                "y" | "Y" | "x" | "X" | "d" | "D" | "p" | "P"
+                            ) =>
                     {
                         if !repeat && matches!(self.interaction.mode, InteractionMode::Idle) {
                             match c.as_bytes()[0].to_ascii_lowercase() {
                                 b'y' => self.copy_selection(),
+                                b'x' => self.cut_selection(),
                                 b'd' => self.delete_selection(),
                                 b'p' => self.paste_selection(),
                                 _ => unreachable!(),
@@ -405,7 +420,13 @@ impl ApplicationHandler for MathCanvasApp {
                         let can_start_interaction =
                             matches!(&self.interaction.mode, InteractionMode::Idle);
 
-                        if self.selection.active
+                        if self.gap.active
+                            && is_primary_press
+                            && !self.interaction.inputs.space
+                            && can_start_interaction
+                        {
+                            self.start_gap_gesture(position);
+                        } else if self.selection.active
                             && is_primary_press
                             && !self.interaction.inputs.space
                             && can_start_interaction
@@ -442,7 +463,9 @@ impl ApplicationHandler for MathCanvasApp {
                             }
                         } else if (is_middle_press || is_primary_press) && can_start_interaction {
                             self.ensure_frame_current();
-                            if self.selection.active && self.clear_selection_outline() {
+                            if (self.selection.active && self.clear_selection_outline())
+                                || (self.gap.active && self.clear_gap_outline())
+                            {
                                 self.schedule_redraw();
                             }
                             self.interaction.mode = InteractionMode::Panning {
@@ -451,6 +474,12 @@ impl ApplicationHandler for MathCanvasApp {
                                 offset: [0, 0],
                             };
                         }
+                    }
+                    ElementState::Released
+                        if is_primary_press
+                            && matches!(self.interaction.mode, InteractionMode::Spacing(_)) =>
+                    {
+                        self.finish_gap_gesture(position);
                     }
                     ElementState::Released
                         if is_primary_press
@@ -626,11 +655,13 @@ impl ApplicationHandler for MathCanvasApp {
                             needs_redraw = true;
                         }
                     }
-                    InteractionMode::Selecting { .. } | InteractionMode::MovingSelection { .. } => {
-                        needs_redraw = position != previous_position
-                    }
+                    InteractionMode::Selecting { .. }
+                    | InteractionMode::MovingSelection { .. }
+                    | InteractionMode::Spacing(_) => needs_redraw = position != previous_position,
                     InteractionMode::Erasing => should_erase = true,
-                    InteractionMode::Idle => {}
+                    InteractionMode::Idle => {
+                        needs_redraw = self.gap.active && position != previous_position;
+                    }
                 }
 
                 if should_erase {
@@ -646,7 +677,9 @@ impl ApplicationHandler for MathCanvasApp {
                 ..
             } if matches!(
                 self.interaction.mode,
-                InteractionMode::Selecting { .. } | InteractionMode::MovingSelection { .. }
+                InteractionMode::Selecting { .. }
+                    | InteractionMode::MovingSelection { .. }
+                    | InteractionMode::Spacing(_)
             ) =>
             {
                 self.interaction.mode = InteractionMode::Idle;

@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::rc::Rc;
 
 use softbuffer::{Rect, Surface};
-use tiny_skia::{Paint, PathBuilder, Pixmap, Stroke as SkiaStroke};
+use tiny_skia::{Paint, PathBuilder, Pixmap, PremultipliedColorU8, Stroke as SkiaStroke};
 use winit::window::Window;
 
 use crate::app::camera::Camera;
@@ -560,6 +560,25 @@ impl Presenter {
             }
         }
         presented
+    }
+
+    pub fn paint_overlay<const N: usize>(
+        &mut self,
+        strips: [Option<PixelRect>; N],
+        color: PremultipliedColorU8,
+    ) {
+        let Some(frame) = &mut self.frame_pixmap else {
+            return;
+        };
+        let width = frame.width() as usize;
+        let pixels = frame.pixels_mut();
+        for rect in strips.into_iter().flatten() {
+            let rows = &mut pixels[rect.y0 as usize * width..rect.y1 as usize * width];
+            for row in rows.chunks_exact_mut(width) {
+                row[rect.x0 as usize..rect.x1 as usize].fill(color);
+            }
+            add_damage_rect(&mut self.pending_damage, rect);
+        }
     }
 
     pub fn has_damage(&self) -> bool {
