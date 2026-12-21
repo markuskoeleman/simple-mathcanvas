@@ -23,6 +23,77 @@ fn convert_row(destination: &mut [u32], source_rgba: &[u8], xor: u32) {
     }
 }
 
+// A4 with 10 mm margins leaves a 190 x 277 mm writing area.
+const GUIDE_WIDTH: i64 = 1600;
+const TICK_LENGTH: i64 = 20;
+
+pub(super) struct PrintGuide {
+    pub origin: [i64; 2],
+    pub bottom: u32,
+}
+
+impl PrintGuide {
+    // Use identical clipping for drawing and for restoring the pixels on toggle.
+    pub fn strips(&self, rect: PixelRect, mut emit: impl FnMut(PixelRect)) {
+        let bottom = rect.y1.min(self.bottom);
+        if rect.y0 >= bottom {
+            return;
+        }
+        let [left, top] = self.origin;
+        let right = left + GUIDE_WIDTH;
+        let x0 = i64::from(rect.x0);
+        let x1 = i64::from(rect.x1);
+        for (edge, start) in [(left, left), (right, right - TICK_LENGTH + 1)] {
+            let from = start.max(x0);
+            let to = (start + TICK_LENGTH).min(x1);
+            if from >= to {
+                continue;
+            }
+            if (x0..x1).contains(&edge) {
+                emit(PixelRect {
+                    x0: edge as u32,
+                    x1: edge as u32 + 1,
+                    y0: rect.y0,
+                    y1: bottom,
+                });
+            }
+            // Round each boundary from its absolute page index, so fractional
+            // page heights don't accumulate error above or below the origin.
+            const STEP: i64 = GUIDE_WIDTH * 277;
+            let mut page = ((i64::from(rect.y0) - top) * 190).div_euclid(STEP);
+            loop {
+                let y = top + (page * STEP + 95).div_euclid(190);
+                if y >= i64::from(bottom) {
+                    break;
+                }
+                if y >= i64::from(rect.y0) {
+                    emit(PixelRect {
+                        x0: from as u32,
+                        x1: to as u32,
+                        y0: y as u32,
+                        y1: y as u32 + 1,
+                    });
+                }
+                page += 1;
+            }
+        }
+    }
+
+    // Only touch blank pixels in the outgoing buffer, preserving ink and previews.
+    fn draw(&self, pixels: &mut [u32], width: usize, rect: PixelRect, background: u32) {
+        self.strips(rect, |strip| {
+            for y in strip.y0..strip.y1 {
+                let row = y as usize * width;
+                for pixel in &mut pixels[row + strip.x0 as usize..row + strip.x1 as usize] {
+                    if *pixel == background {
+                        *pixel = background ^ 0x0024303c;
+                    }
+                }
+            }
+        });
+    }
+}
+
 #[derive(Default)]
 pub struct Presenter {
     surface: Option<Surface<Rc<dyn Window>, Rc<dyn Window>>>,
@@ -383,7 +454,11 @@ impl Presenter {
         coalesce_ordered(damage_rects, &mut self.pending_damage);
     }
 
-    fn render_pan_frame(&mut self, interaction: &InteractionMode) -> bool {
+    fn render_pan_frame(
+        &mut self,
+        interaction: &InteractionMode,
+        guide: Option<PrintGuide>,
+    ) -> bool {
         let invert = self.invert_contrast;
         let xor = if invert { RGB_INVERT_MASK } else { 0 };
         let background = xor;
@@ -441,6 +516,14 @@ impl Presenter {
             }
         }
 
+        if let Some(guide) = guide {
+            guide.draw(
+                &mut buffer,
+                width,
+                PixelRect::full(width as u32, height as u32),
+                background,
+            );
+        }
         let presented = buffer.present().is_ok();
         if presented {
             self.damage_history.clear();
@@ -451,9 +534,13 @@ impl Presenter {
         presented
     }
 
-    pub fn render(&mut self, interaction: &InteractionMode) -> bool {
+    pub(super) fn render(
+        &mut self,
+        interaction: &InteractionMode,
+        guide: Option<PrintGuide>,
+    ) -> bool {
         if matches!(interaction, InteractionMode::Panning { .. }) {
-            return self.render_pan_frame(interaction);
+            return self.render_pan_frame(interaction, guide);
         }
 
         // No canonical-frame changes means there is nothing new to submit.
@@ -522,6 +609,12 @@ impl Presenter {
                 let destination_row = &mut buffer[pixel_start..pixel_end];
 
                 convert_row(destination_row, source_row, xor);
+            }
+        }
+
+        if let Some(guide) = guide {
+            for &rect in &self.update_rects {
+                guide.draw(&mut buffer, width, rect, xor);
             }
         }
 
@@ -596,5 +689,92 @@ impl Presenter {
                 .push(PixelRect::full(frame.width(), frame.height()));
         }
         self.damage_history.clear();
+    }
+}
+
+#[cfg(test)]
+mod guide_tests {
+    use super::*;
+    #[test]
+    fn guide_respects_damage_ink_and_command_bar() {
+        for background in [0, RGB_INVERT_MASK] {
+            let mut pixels = [background; 16];
+            pixels[6] = 0x123456;
+            let guide = PrintGuide {
+                origin: [2, 3],
+                bottom: 3,
+            };
+            guide.draw(
+                &mut pixels,
+                4,
+                PixelRect {
+                    x0: 0,
+                    y0: 1,
+                    x1: 4,
+                    y1: 4,
+                },
+                background,
+            );
+            assert_eq!(pixels[2], background);
+            assert_eq!(pixels[6], 0x123456);
+            assert_ne!(pixels[10], background);
+            assert_eq!(pixels[14], background);
+            assert_eq!(pixels.iter().filter(|&&p| p != background).count(), 2);
+        }
+    }
+
+    #[test]
+    fn ticks_face_inward_and_follow_the_a4_ratio_in_both_directions() {
+        let guide = PrintGuide {
+            origin: [25, 4666],
+            bottom: u32::MAX,
+        };
+        let mut ticks = Vec::new();
+        guide.strips(PixelRect::full(1700, 9333), |r| {
+            if r.x1 - r.x0 > 1 {
+                ticks.push((r.x0, r.x1, r.y0));
+            }
+        });
+        let mut expected = Vec::new();
+        for (start, end) in [(25, 45), (1606, 1626)] {
+            for y in [1, 2333, 4666, 6999, 9331] {
+                expected.push((start, end, y));
+            }
+        }
+        assert_eq!(ticks, expected);
+
+        // After 19 pages the exact height is 44,320 pixels.
+        let distant = PrintGuide {
+            origin: [25, -44_320],
+            bottom: u32::MAX,
+        };
+        let mut tick_at_top = false;
+        distant.strips(PixelRect::full(1700, 1), |r| {
+            tick_at_top |= r.x0 == 25 && r.x1 == 45;
+        });
+        assert!(tick_at_top);
+    }
+
+    #[test]
+    fn tick_can_be_redrawn_without_its_ruler() {
+        let guide = PrintGuide {
+            origin: [-5, 1],
+            bottom: 2,
+        };
+        let mut pixels = [0; 32];
+        pixels[10] = 0x123456;
+        guide.draw(
+            &mut pixels,
+            8,
+            PixelRect {
+                x0: 1,
+                x1: 4,
+                y0: 0,
+                y1: 4,
+            },
+            0,
+        );
+        assert_eq!(&pixels[8..13], &[0, 0x0024303c, 0x123456, 0x0024303c, 0]);
+        assert_eq!(pixels.iter().filter(|&&p| p != 0).count(), 3);
     }
 }

@@ -80,6 +80,7 @@ pub struct MathCanvasApp {
     event_loop_proxy: Option<EventLoopProxy>,
     initial_view_center: Option<[f32; 2]>,
     command_bar: CommandBar,
+    show_print_guide: bool,
     // Defer IME shutdown until the command bar's cleared frame has actually
     // been presented. This keeps platform IME work from delaying its dismissal.
     disable_ime_after_redraw: bool,
@@ -113,6 +114,7 @@ impl Default for MathCanvasApp {
             event_loop_proxy: None,
             initial_view_center: None,
             command_bar: CommandBar::default(),
+            show_print_guide: false,
             disable_ime_after_redraw: false,
             #[cfg(debug_assertions)]
             presents_in_window: 0,
@@ -140,21 +142,21 @@ impl MathCanvasApp {
         Ok(app)
     }
 
-    // Return the centre of the Writing-mode camera in document/world
-    // coordinates. Overview has its own temporary camera, so use its saved
-    // writing-camera pan instead. During a pointer-pan gesture include the
-    // currently displayed preview offset, not just the pre-gesture camera.
-    fn writing_view_center_world(&self) -> Option<[f32; 2]> {
-        let (width, height) = self.presenter.frame_dimensions()?;
-        let pan = match (&self.view_mode, &self.interaction.mode) {
+    // Use the visible pan, including any uncommitted pointer movement.
+    fn writing_pan(&self) -> [i32; 2] {
+        match (&self.view_mode, &self.interaction.mode) {
             (ViewMode::Overview { writing_camera }, _) => writing_camera.pan,
             (ViewMode::Writing, InteractionMode::Panning { origin, offset, .. }) => [
                 origin[0].saturating_add(offset[0]),
                 origin[1].saturating_add(offset[1]),
             ],
             (ViewMode::Writing, _) => self.camera.pan,
-        };
+        }
+    }
 
+    fn writing_view_center_world(&self) -> Option<[f32; 2]> {
+        let (width, height) = self.presenter.frame_dimensions()?;
+        let pan = self.writing_pan();
         Some([
             (width as f32 * 0.5 - pan[0] as f32) / WRITING_ZOOM,
             (height as f32 * 0.5 - pan[1] as f32) / WRITING_ZOOM,
@@ -1164,8 +1166,40 @@ impl MathCanvasApp {
         }
     }
 
+    fn print_guide(&self) -> Option<presenter::PrintGuide> {
+        if !self.show_print_guide || self.view_mode.is_overview() {
+            return None;
+        }
+        Some(presenter::PrintGuide {
+            // The canvas origin projects directly to the writing camera's pan.
+            origin: self.writing_pan().map(i64::from),
+            bottom: if self.command_bar.active {
+                self.command_bar_region()?.y0
+            } else {
+                u32::MAX
+            },
+        })
+    }
+
+    fn toggle_print_guide(&mut self) {
+        let Some((width, height)) = self.presenter.frame_dimensions() else {
+            return;
+        };
+        self.show_print_guide = !self.show_print_guide;
+        // The same strips need repainting when showing and hiding the rulers.
+        let guide = presenter::PrintGuide {
+            origin: self.writing_pan().map(i64::from),
+            bottom: height,
+        };
+        guide.strips(PixelRect::full(width, height), |strip| {
+            self.presenter.add_damage(strip)
+        });
+        self.schedule_redraw();
+    }
+
     fn render(&mut self) -> bool {
-        self.presenter.render(&self.interaction.mode)
+        self.presenter
+            .render(&self.interaction.mode, self.print_guide())
     }
 
     fn record_successful_present(&mut self, started: Instant) {
@@ -1346,5 +1380,55 @@ impl MathCanvasApp {
         if let Some(window) = &self.window {
             window.request_redraw();
         }
+    }
+}
+
+#[cfg(test)]
+mod print_guide_tests {
+    use super::*;
+    #[test]
+    fn guide_stays_at_canvas_origin_across_pan_resize_and_toggles() {
+        let mut app = MathCanvasApp::default();
+        app.presenter.set_frame_size(1800, 100);
+        app.camera.pan = [50, -3140];
+        assert!(app.print_guide().is_none());
+        app.toggle_print_guide();
+        assert_eq!(app.print_guide().unwrap().origin, [50, -3140]);
+        app.interaction.mode = InteractionMode::Panning {
+            origin: app.camera.pan,
+            pointer_origin: [0., 0.],
+            offset: [80, -100],
+        };
+        assert_eq!(app.print_guide().unwrap().origin, [130, -3240]);
+        app.settle_pan_interaction();
+        app.toggle_print_guide();
+        assert!(app.print_guide().is_none());
+        app.presenter.set_frame_size(1600, 100);
+        app.toggle_print_guide();
+        assert_eq!(app.print_guide().unwrap().origin, [130, -3240]);
+    }
+
+    #[test]
+    fn ruler_placement_does_not_change_the_document() {
+        let mut app = MathCanvasApp::default();
+        app.presenter.set_frame_size(1600, 100);
+        let before = app.serialize_snapshot_for_save().unwrap();
+        app.toggle_print_guide();
+        app.toggle_print_guide();
+        assert_eq!(before, app.serialize_snapshot_for_save().unwrap());
+        assert!(!app.autosave.dirty);
+    }
+
+    #[test]
+    fn narrow_view_between_rulers_does_not_reposition_them() {
+        let mut app = MathCanvasApp::default();
+        app.presenter.set_frame_size(800, 100);
+        app.camera.pan = [-40, 100];
+        app.toggle_print_guide();
+        app.print_guide()
+            .unwrap()
+            .strips(PixelRect::full(800, 100), |_| {
+                panic!("both rulers should be off screen")
+            });
     }
 }
